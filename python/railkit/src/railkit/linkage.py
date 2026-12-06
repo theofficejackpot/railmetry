@@ -66,7 +66,15 @@ class FSModel:
 
 
 def fit(pairs: list[Pair], n_fields: int = 4, alpha: float = 0.5) -> FSModel:
-    """Estimate m/u from labelled pairs (Laplace smoothing alpha)."""
+    """Estimate m/u from ID-labelled crashes only (Laplace smoothing alpha).
+
+    Only crashes whose FARS record carries a crossing ID contribute: their true partner is known,
+    so every OTHER candidate for the same crash is a certain non-match. Candidates of crashes with
+    no ID are excluded because some of them are true matches (that is the point of the study);
+    counting them as non-matches would inflate u at high-agreement levels and shrink the weights.
+    Caveat: ID-coded crashes may be easier than the rest, so m may be optimistic for them.
+    """
+    pairs = [p for p in pairs if p["rail_crossing_id"] is not None]
     m = [defaultdict(float) for _ in range(n_fields)]
     u = [defaultdict(float) for _ in range(n_fields)]
     nm = nu = 0

@@ -65,7 +65,7 @@ All US-government, no key needed for small pulls. Use Socrata `/resource/<id>.js
 | FRA Form 57 crossing incidents | `7wn6-i5b9` | 251,926 rows | no lat/lon; `gradecrossingid` present on ~98% -> join to inventory; |
 | FRA Form 55a casualties | `rash-pd2d` | 1.15M rows | joins on `incidentkey`/`reportkey` |
 | FRA Form 71 crossing inventory | `m2f8-22s6` (current, decoded); `xp92-5xme` raw codes; `vhwz-raag` = 5M-row revision history, don't use for current state | 438,970 rows; **242,715 open** (`crossingclosed='No'`), 242,051 with lat/lon, 160,736 with AADT | text-typed numerics; sentinel 1970-01-01 dates; trains/day from `totaldaylightthrutrains`, `totalnighttimethrutrains`, `movementsperday`; inventory holds current values only |
-| STB EP 724 | opendata.stb.gov Opendatasoft API, dataset `ep724-public-data` | 1.49M rows long format, weekly, 2017-2026; 5,000 req/day | legacy consolidated xlsx **discontinued after 2026-12-31**; portal is beta, license page 404; CPKC restatement and CSXT Oct 27-29 2026 gap; dedupe on `report_amended_boolean` |
+| STB EP 724 | opendata.stb.gov Opendatasoft API, dataset `ep724-public-data` | 1.49M rows long format, weekly, 2017-2026; 5,000 req/day | legacy consolidated xlsx **discontinued after 2026-12-31**; portal is beta, license page 404; CPKC restatement and CSXT Oct 27-29 2026 gap; portal has NO amendment flag (verified); loader warns on duplicate keys |
 | BTS NARN lines | ArcGIS FeatureServer `NTAD_North_American_Rail_Network_Lines/0` (services.arcgis.com/xOi1kZaI0eWDREZv) | 302,774 polylines, max 2000/page | includes Canada/Mexico; no traffic density; yards + nodes layers exist |
 | BTS freight indicators | data.bts.gov `y5ut-ibwt` | 27,335 rows, updated 2026-12-01 | mostly re-publishes STB series; low priority |
 | FEMA declarations | `https://www.fema.gov/api/open/v2/DisasterDeclarationsSummaries` | ~70.7K rows, OData paging | one row per county/disaster; `hash` for change detection |
@@ -78,6 +78,11 @@ All US-government, no key needed for small pulls. Use Socrata `/resource/<id>.js
 
 **Dropped:** PHMSA hazmat (no API/bulk file; only an interactive export tool). Phase 4 uses FRA Form 54 hazmat-release fields + NOAA weather.
 **Pending manual check:** INFORMS RAS 2026 data on Kaggle (competition closed 2026-08-21; registration/rules gate; contents and license unverified). FRA compliance manuals returned 403 to automation, so the agent corpus starts with regulations only.
+
+## Status (2026-12-06)
+Phase 1 done locally (droplet not yet provisioned). Phase 2 done. Phase 3 done except the Shiny
+explorer and PMTiles layer. Phase 6 done. Phases 4, 5, 7 not started. Sources still only probed,
+not loaded: NARN, NOAA Storm Events / AORC, STB waybill, Amtrak, eCFR.
 
 ## Phases 2-7 (outline)
 | Phase | Deliverable | Key choices to settle then |

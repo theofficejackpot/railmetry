@@ -14,7 +14,7 @@ from typing import Iterator
 
 import httpx
 
-from railkit.sources.base import Loader
+from railkit.sources.base import Loader, SchemaDrift
 
 URL = "https://static.nhtsa.gov/nhtsa/downloads/FARS/{y}/National/FARS{y}NationalCSV.zip"
 FIRST_YEAR = 2015
@@ -58,5 +58,12 @@ class FarsLoader(Loader):
                 with zipfile.ZipFile(tmp) as z:
                     member = next(n for n in z.namelist() if n.lower().endswith("accident.csv"))
                     with z.open(member) as f:
-                        for row in csv.DictReader(io.TextIOWrapper(f, encoding="latin-1")):
+                        reader = csv.DictReader(io.TextIOWrapper(f, encoding="latin-1"))
+                        # latin-1 decoding turns a UTF-8 BOM into 'ï»¿'; strip it from the first header.
+                        reader.fieldnames = [h.lstrip("\ufeff").removeprefix("ï»¿").strip()
+                                             for h in (reader.fieldnames or [])]
+                        missing = self.required_fields - set(reader.fieldnames)
+                        if missing:
+                            raise SchemaDrift(f"fars_crashes {y}: columns missing from CSV: {sorted(missing)}")
+                        for row in reader:
                             yield {k: row.get(k) for k in KEEP}

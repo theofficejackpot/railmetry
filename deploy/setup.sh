@@ -17,9 +17,22 @@ apt-get install -y ufw fail2ban unattended-upgrades nginx certbot python3-certbo
 echo "== uv (python)"
 curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
+echo "== quarto (pinned release; verify the checksum on the release page if you need provenance)"
+QUARTO_VERSION=1.11.9
+if ! command -v quarto >/dev/null; then
+  [ "$(dpkg --print-architecture)" = amd64 ] || { echo "install quarto for $(dpkg --print-architecture) manually"; exit 1; }
+  curl -fsSL -o /tmp/quarto.deb "https://github.com/quarto-dev/quarto-cli/releases/download/v${QUARTO_VERSION}/quarto-${QUARTO_VERSION}-linux-amd64.deb"
+  dpkg -i /tmp/quarto.deb && rm -f /tmp/quarto.deb
+fi
+
+echo "== R packages used by site/ and the railkit R package (system library)"
+Rscript -e 'install.packages(c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"), repos="https://cloud.r-project.org", Ncpus=2)'
+
 echo "== app user + dirs"
 id -u $APP_USER >/dev/null 2>&1 || adduser --disabled-password --gecos "" $APP_USER
-install -d -o $APP_USER -g $APP_USER $APP_DIR $APP_DIR/site $APP_DIR/repo /var/backups/railkit
+install -d -o $APP_USER -g $APP_USER $APP_DIR $APP_DIR/site $APP_DIR/repo $APP_DIR/Rlib /var/backups/railkit
+# The repo is usually cloned as root (docs/DEPLOY.md); the deploy hook runs as $APP_USER.
+chown -R $APP_USER:$APP_USER $APP_DIR/repo
 install -d -m 700 -o $APP_USER -g $APP_USER /home/$APP_USER/.ssh
 grep -qF "$DEPLOY_PUBKEY" /home/$APP_USER/.ssh/authorized_keys 2>/dev/null || \
   echo "restrict,command=\"/srv/railkit/repo/deploy/deploy-hook.sh\" $DEPLOY_PUBKEY" >> /home/$APP_USER/.ssh/authorized_keys
@@ -42,12 +55,15 @@ echo "== firewall + ssh hardening"
 ufw default deny incoming; ufw default allow outgoing
 ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp
 ufw --force enable
-cat >/etc/ssh/sshd_config.d/99-railkit.conf <<'SSH'
+# Named 00-* on purpose: sshd keeps the FIRST value it reads, and Ubuntu cloud images ship
+# 50-cloud-init.conf with PasswordAuthentication yes, so a 99-* file would lose.
+cat >/etc/ssh/sshd_config.d/00-railkit.conf <<'SSH'
 PasswordAuthentication no
 PermitRootLogin prohibit-password
 KbdInteractiveAuthentication no
 SSH
 systemctl reload ssh
+[ "$(sshd -T | awk '$1=="passwordauthentication"{print $2}')" = no ] || { echo "!! sshd still allows password login; fix before continuing"; exit 1; }
 systemctl enable --now fail2ban unattended-upgrades
 
 echo "== nginx + TLS"

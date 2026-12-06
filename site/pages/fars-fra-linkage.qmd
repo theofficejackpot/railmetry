@@ -90,5 +90,11 @@ unl |> head(10) |> transmute(Year = year, Date = crash_date, State = state_name,
 
 - Evaluation covers only crashes with an ID, which may not resemble crashes without one.
 - FRA locations are the *crossing's* coordinates, not the crash's; FARS gives the crash point.
+- Non-match rates (`u`) come only from candidates of ID-coded crashes, because candidates of
+  uncoded crashes may be true matches; the weights are still fit on crashes that may be easier
+  than the rest.
+- The non-match rates rest on only `r e0$n_nonmatch_pairs` known non-match pairs, so the weights are
+  coarse: scores separate matches from non-matches mainly through distance, and several levels
+  carry small weights. Blocking (same date window, within 5 km) does much of the work.
 - Weights are estimated from 2015-`r e0$train_end` and applied to all years.
 - Only fatal crashes are linked, so the fatality-count field is informative by construction.

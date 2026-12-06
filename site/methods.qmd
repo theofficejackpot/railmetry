@@ -12,16 +12,16 @@ title: "Methods & data"
 
 ## Sources
 
-| Source | Provider | Used for |
-|---|---|---|
-| Rail equipment accidents (Form 54) | FRA | Derailments, damage, hazmat release |
-| Highway-rail incidents (Form 57) | FRA | Crossing collisions |
-| Crossing inventory (Form 71) | FRA | Crossing attributes and exposure |
-| Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online |
-| North American Rail Network lines | BTS | Network map |
-| Storm Events, AORC hourly weather | NOAA | Weather effects |
-| Disaster declarations | FEMA | Disruption overlay |
-| Fatality Analysis Reporting System | NHTSA | Crash linkage study |
+| Source | Provider | Used for | Status |
+|---|---|---|---|
+| Rail equipment accidents (Form 54) | FRA | Derailments, damage, hazmat release | Loaded |
+| Highway-rail incidents (Form 57) | FRA | Crossing collisions | Loaded |
+| Crossing inventory (Form 71) | FRA | Crossing attributes and exposure | Loaded |
+| Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online | Loaded |
+| North American Rail Network lines | BTS | Network map | Planned |
+| Storm Events, AORC hourly weather | NOAA | Weather effects | Planned |
+| Disaster declarations | FEMA | Disruption overlay | Loaded |
+| Fatality Analysis Reporting System | NHTSA | Crash linkage study | Loaded |
 
 ## Known data caveats
 
@@ -29,8 +29,8 @@ title: "Methods & data"
   located by state and county.
 - The crossing inventory holds **current** values (trains per day, traffic counts), not the values
   at the time of an older incident, so exposure for historical years is approximate.
-- STB metrics were restated when CPKC replaced CP and KCS reporting; railroads can amend weekly
-  values, and the latest value wins.
+- CPKC replaced separate CP and KCS reporting in 2025, so those series end and a new one begins.
+  The STB portal publishes no amendment flag; the loader warns if duplicate weekly keys appear.
 
 ## What "risk" means here
 

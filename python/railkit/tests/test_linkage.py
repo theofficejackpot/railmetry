@@ -49,3 +49,15 @@ def test_assignment_is_one_to_one():
     pairs.append(pair(None, "X0", 0.2, 14, dt.time(14, 5), key="R0", case=999))
     links = L.assign(pairs, L.fit(pairs), threshold=0)
     assert len({v["reportkey"] for v in links.values()}) == len(links)
+
+
+def test_unlabelled_crashes_do_not_contaminate_nonmatch_rates():
+    """Candidates of crashes with no ID may be true matches, so they must not feed u."""
+    t = dt.time
+    labelled = synthetic()
+    # 200 unlabelled crashes that look exactly like true matches
+    contaminated = [pair(None, "Q%d" % i, 0.05, 14, t(14, 5), key="U%d" % i, case=1000 + i) for i in range(200)]
+    clean_model = L.fit(labelled)
+    dirty_model = L.fit(labelled + contaminated)
+    assert dirty_model.n_nonmatch == clean_model.n_nonmatch
+    assert dirty_model.weights == clean_model.weights

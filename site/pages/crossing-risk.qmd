@@ -88,12 +88,28 @@ ev$deviance |>
   knitr::kable()
 ```
 
-**Interpretable vs. predictive.** The negative binomial *explains* (rate ratios, honest
-uncertainty). XGBoost *ranks*: it captures more held-out incidents in the top slices and has the
-lowest held-out deviance, which matters if the job is choosing which crossings to review first.
-Both beat the simple exposure ranking, so the extra inputs earn their place. Poisson and negative
-binomial give nearly the same point predictions; the negative binomial's advantage is correct
-standard errors, not better ranking.
+```{r}
+#| results: asis
+c10 <- ev$capture |> filter(top == 0.10) |> select(model, capture) |> tibble::deframe()
+dv  <- ev$deviance |> select(model, poisson_deviance) |> tibble::deframe()
+mods <- c("pois", "nb", "xgb")
+best_rank <- mods[which.max(c10[mods])]
+best_dev  <- mods[which.min(dv[mods])]
+nm <- c(pois = "Poisson", nb = "The negative binomial", xgb = "XGBoost")
+beating <- mods[c10[mods] > c10["exposure_only"]]
+cat("**Interpretable vs. predictive.** The negative binomial *explains* (rate ratios, honest ",
+    "uncertainty); XGBoost is built to *rank*. In this run ", nm[best_rank], " captured the most ",
+    "held-out incidents in the top 10% (", round(100 * c10[best_rank]), "%) and ", nm[best_dev],
+    " had the lowest held-out deviance. ",
+    if (length(beating) == 3) "All three models beat the simple trains-x-traffic ranking at the top 10%"
+    else if (length(beating) == 0) "None of the models beat the simple trains-x-traffic ranking at the top 10%, so the extra inputs are not earning their place on this data"
+    else paste0("Only ", paste(nm[beating], collapse = " and "), " beat the simple trains-x-traffic ranking at the top 10%"),
+    " (", round(100 * c10["exposure_only"]), "%). ",
+    if (abs(dv["pois"] - dv["nb"]) / dv["pois"] < 0.01)
+      "Poisson and negative binomial give nearly the same point predictions; the negative binomial's advantage is correct standard errors, not better ranking."
+    else "Poisson and negative binomial differ noticeably in held-out deviance here.",
+    sep = "")
+```
 
 ## Highest-ranked crossings (XGBoost, expected incidents per year)
 
@@ -102,8 +118,9 @@ top <- d |> select(crossing_id, state, latitude, longitude, trains_per_day, aadt
   mutate(expected_per_year = pred$xgb) |>
   arrange(desc(expected_per_year)) |> head(15)
 top |> transmute(`Crossing ID` = crossing_id, State = state, `Trains/day` = trains_per_day,
-                 AADT = aadt, `Incidents 2015-21` = y_train, `Incidents 2022-25` = y_test,
-                 `Expected/yr` = round(expected_per_year, 2)) |> knitr::kable()
+                 AADT = aadt, `Incidents (train)` = y_train, `Incidents (held-out)` = y_test,
+                 `Expected/yr` = round(expected_per_year, 2)) |> knitr::kable(
+  caption = paste0("Train window ", min(train), "-", max(train), "; held-out window ", min(test), "-", max(test), "."))
 ```
 
 ```{r}

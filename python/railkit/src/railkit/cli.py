@@ -55,7 +55,7 @@ def main(argv=None) -> None:
             print(f"weights fit on {model.n_match} true pairs / {model.n_nonmatch} non-matches "
                   f"(<= {a.train_end}); evaluating on {a.train_end + 1}+")
             conn.execute("TRUNCATE mart.fars_fra_eval")
-            for t in (-2, 0, 1, 2, 3):
+            for t in (-4, -2, -1, 0, 0.5):
                 e = L.evaluate(test, model, t)
                 print(e)
                 conn.execute("INSERT INTO mart.fars_fra_eval VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",

@@ -6,8 +6,9 @@
    Public half goes to `setup.sh`; private half becomes the GitHub secret `DEPLOY_SSH_KEY`.
 3. Clone the repo to `/srv/railkit/repo` and run as root:
    `DOMAIN=... EMAIL=... DEPLOY_PUBKEY="$(cat deploy_key.pub)" bash deploy/setup.sh`
-4. Install Shiny Server (.deb from posit.co) and Quarto on the droplet; install the R packages
-   used by `site/` (DBI, RPostgres, dplyr, dbplyr, ggplot2, rmarkdown).
+4. `setup.sh` installs Quarto and every R package the site needs; `render-site.sh` reinstalls the
+   `railkit` R package from the checkout on each render. Install Shiny Server (.deb from
+   posit.co) yourself when you reach the Shiny phase.
 5. GitHub repo secrets: `DEPLOY_SSH_KEY`, `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -H host`).
 6. Put `SOCRATA_APP_TOKEN` (and optional `ALERT_URL`, `RAILKIT_BACKUP_REMOTE`) in `/etc/railkit/env` (chmod 600).
 7. First load: `sudo -u railkit RAILKIT_DSN=postgresql:///railkit uv run --project python/railkit railkit refresh`.

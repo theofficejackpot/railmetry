@@ -12,6 +12,9 @@ import psycopg
 
 log = logging.getLogger("railkit")
 UA = {"User-Agent": "railkit/0.0.1 (open-source rail data project)"}
+# Fields are checked against the union of keys across the first SCHEMA_SAMPLE rows, because
+# Socrata omits null fields: a field absent from row 1 is not necessarily missing upstream.
+SCHEMA_SAMPLE = 1000
 # Refuse to replace existing data with a result this much smaller (guards against truncated pulls).
 MIN_RATIO = 0.5
 
@@ -59,7 +62,7 @@ class Loader(ABC):
                 return LoadResult(self.name, "skipped", last[1] or 0, version)
             prev_rows = last[1] if last else None
             rows = self._load(conn, client, prev_rows)
-            self._log(conn, "loaded", version, rows, None)
+            self._log(conn, "loaded", version, rows, self.post_check(conn))
             return LoadResult(self.name, "loaded", rows, version)
         except Exception as e:
             conn.rollback()
@@ -71,22 +74,34 @@ class Loader(ABC):
 
     def _load(self, conn, client, prev_rows: int | None) -> int:
         n = 0
+        seen: set[str] = set()
         with conn.transaction():
             conn.execute(f"TRUNCATE {self.raw_table}")
             with conn.cursor() as cur, cur.copy(f"COPY {self.raw_table} (payload) FROM STDIN") as cp:
                 for rec in self.fetch(client):
-                    if n == 0:
-                        missing = self.required_fields - rec.keys()
-                        if missing:
-                            raise SchemaDrift(f"{self.name}: missing expected fields {sorted(missing)}")
+                    if n < SCHEMA_SAMPLE:
+                        seen |= rec.keys()
+                    if n == SCHEMA_SAMPLE - 1:
+                        self._check_schema(seen)
                     cp.write_row((json.dumps(rec, separators=(",", ":")),))
                     n += 1
             if n == 0:
                 raise SchemaDrift(f"{self.name}: upstream returned zero rows")
+            if n < SCHEMA_SAMPLE:
+                self._check_schema(seen)
             if prev_rows and n < prev_rows * MIN_RATIO:
                 raise SchemaDrift(f"{self.name}: got {n} rows vs {prev_rows} previously; refusing to replace")
             conn.execute(f"REFRESH MATERIALIZED VIEW {self.clean_view}")
         return n
+
+    def _check_schema(self, seen: set[str]) -> None:
+        missing = self.required_fields - seen
+        if missing:
+            raise SchemaDrift(f"{self.name}: missing expected fields {sorted(missing)}")
+
+    def post_check(self, conn: psycopg.Connection) -> str | None:
+        """Optional data-quality check run after the clean view refresh; return a warning or None."""
+        return None
 
     # ---- provenance ------------------------------------------------------
     def _last_loaded(self, conn) -> tuple[str | None, int | None] | None:

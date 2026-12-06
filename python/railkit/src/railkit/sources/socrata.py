@@ -10,6 +10,11 @@ import httpx
 from railkit.sources.base import Loader
 
 HOST = "https://data.transportation.gov"
+RETRYABLE = {429, 500, 502, 503, 504}
+
+
+class _Transient(Exception):
+    """Retryable HTTP status (rate limit or server error)."""
 
 
 class SocrataLoader(Loader):
@@ -28,11 +33,11 @@ class SocrataLoader(Loader):
         for attempt in range(5):
             try:
                 r = client.get(url, params=params, headers=self._headers())
-                if r.status_code in (429, 500, 502, 503, 504):
-                    raise httpx.HTTPStatusError("retryable", request=r.request, response=r)
-                r.raise_for_status()
+                if r.status_code in RETRYABLE:
+                    raise _Transient(r.status_code)
+                r.raise_for_status()           # other 4xx (404, 403, ...) fail immediately
                 return r
-            except (httpx.TransportError, httpx.HTTPStatusError):
+            except (httpx.TransportError, _Transient):
                 if attempt == 4:
                     raise
                 time.sleep(2 ** attempt)

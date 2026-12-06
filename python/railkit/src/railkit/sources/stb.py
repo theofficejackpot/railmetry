@@ -32,3 +32,12 @@ class StbEp724Loader(Loader):
             for line in r.iter_lines():
                 if line.strip():
                     yield json.loads(line)
+
+    def post_check(self, conn) -> str | None:
+        (raw,) = conn.execute("SELECT count(*) FROM raw.stb_ep724").fetchone()
+        (clean,) = conn.execute("SELECT count(*) FROM clean.stb_ep724").fetchone()
+        if raw != clean:
+            return (f"WARNING: {raw - clean} rows collapsed by duplicate (railroad, measure, "
+                    "sub-measure, week) keys; the portal has no amendment flag, so which value "
+                    "is newer is unknown")
+        return None
