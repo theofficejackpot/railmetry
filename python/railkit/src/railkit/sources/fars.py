@@ -26,7 +26,8 @@ class FarsLoader(Loader):
     name = "fars_crashes"
     raw_table = "raw.fars_crashes"
     clean_view = "clean.fars_crashes"
-    required_fields = {"ST_CASE", "YEAR", "LATITUDE", "LONGITUD", "FATALS", "RAIL"}
+    required_fields = {"ST_CASE", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "STATE", "LATITUDE",
+                       "LONGITUD", "FATALS", "RAIL"}
 
     def __init__(self, first_year: int = FIRST_YEAR, last_year: int | None = None):
         self.first_year = first_year

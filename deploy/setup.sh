@@ -17,16 +17,20 @@ apt-get install -y ufw fail2ban unattended-upgrades nginx certbot python3-certbo
 echo "== uv (python)"
 curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
-echo "== quarto (pinned release; verify the checksum on the release page if you need provenance)"
+echo "== quarto (pinned release, sha256 verified)"
 QUARTO_VERSION=1.11.9
 if ! command -v quarto >/dev/null; then
   [ "$(dpkg --print-architecture)" = amd64 ] || { echo "install quarto for $(dpkg --print-architecture) manually"; exit 1; }
   curl -fsSL -o /tmp/quarto.deb "https://github.com/quarto-dev/quarto-cli/releases/download/v${QUARTO_VERSION}/quarto-${QUARTO_VERSION}-linux-amd64.deb"
+  # sha256 from the official release checksums file (quarto-1.11.9-checksums.txt); update with the version
+  echo "64078d1623d9ab89da766591f3410a0756f3737a37efb0897c7e84b863bf092a  /tmp/quarto.deb" | sha256sum -c -
   dpkg -i /tmp/quarto.deb && rm -f /tmp/quarto.deb
 fi
 
 echo "== R packages used by site/ and the railkit R package (system library)"
 Rscript -e 'install.packages(c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"), repos="https://cloud.r-project.org", Ncpus=2)'
+
+Rscript -e 'need <- c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"); miss <- setdiff(need, rownames(installed.packages())); if (length(miss)) { message("R packages failed to install: ", paste(miss, collapse=", ")); quit(status = 1) }'
 
 echo "== app user + dirs"
 id -u $APP_USER >/dev/null 2>&1 || adduser --disabled-password --gecos "" $APP_USER

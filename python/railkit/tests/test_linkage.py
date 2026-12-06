@@ -61,3 +61,10 @@ def test_unlabelled_crashes_do_not_contaminate_nonmatch_rates():
     dirty_model = L.fit(labelled + contaminated)
     assert dirty_model.n_nonmatch == clean_model.n_nonmatch
     assert dirty_model.weights == clean_model.weights
+
+
+def test_fit_refuses_when_no_labelled_pairs():
+    import pytest
+    unlabelled = [pair(None, "A", 0.1, 14, dt.time(14, 0), key=f"U{i}", case=i) for i in range(50)]
+    with pytest.raises(ValueError, match="labelled"):
+        L.fit(unlabelled)

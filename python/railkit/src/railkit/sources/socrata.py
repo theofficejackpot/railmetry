@@ -31,16 +31,19 @@ class SocrataLoader(Loader):
 
     def _get(self, client, url, **params) -> httpx.Response:
         for attempt in range(5):
+            wait = 2 ** attempt
             try:
                 r = client.get(url, params=params, headers=self._headers())
-                if r.status_code in RETRYABLE:
+                if r.status_code in RETRYABLE and attempt < 4:
+                    ra = r.headers.get("Retry-After", "")
+                    wait = min(int(ra), 60) if ra.isdigit() else wait
                     raise _Transient(r.status_code)
-                r.raise_for_status()           # other 4xx (404, 403, ...) fail immediately
+                r.raise_for_status()           # permanent 4xx, or the final retryable failure
                 return r
             except (httpx.TransportError, _Transient):
                 if attempt == 4:
                     raise
-                time.sleep(2 ** attempt)
+                time.sleep(wait)
         raise AssertionError("unreachable")
 
     def upstream_version(self, client) -> str | None:

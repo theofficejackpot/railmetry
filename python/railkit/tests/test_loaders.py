@@ -55,7 +55,7 @@ def test_stb_load_dedupes_amended_rows(conn):
     assert n <= len(recs)  # unique on (railroad, measure, sub_measure, week)
     # The portal has no amendment flag, so the collapse is surfaced as a warning, not hidden.
     (detail,) = conn.execute("SELECT detail FROM refresh_log WHERE status='loaded' ORDER BY id DESC LIMIT 1").fetchone()
-    assert detail and "duplicate" in detail
+    assert detail and "share a" in detail
 
 
 def test_schema_drift_fails_loudly_and_keeps_old_data(conn):
@@ -130,3 +130,54 @@ def test_socrata_does_not_retry_permanent_errors():
     with pytest.raises(httpx.HTTPStatusError):
         ld._get(client, "https://data.transportation.gov/resource/nope.json")
     assert len(calls) == 1
+
+
+def test_try_int_rejects_fractions_and_junk(conn):
+    got = conn.execute("SELECT try_int('1.0'), try_int('0.6'), try_int('2.5'), try_int('abc'), try_int(''), try_int('7')").fetchone()
+    assert got == (1, None, None, None, None, 7)
+
+
+def test_fars_view_drops_crashes_without_a_usable_date(conn):
+    rec = lambda m, d: {"ST_CASE": "1", "YEAR": "2023", "MONTH": m, "DAY": d, "HOUR": "1", "MINUTE": "1",
+                        "STATE": "6", "LATITUDE": "34.0", "LONGITUD": "-118.0", "FATALS": "1", "RAIL": "0000000"}
+    ld = REGISTRY["fars_crashes"]
+    obj = type(ld).__new__(type(ld)); obj.__dict__.update(ld.__dict__)
+    obj.upstream_version = lambda c: "v1"
+    obj.fetch = lambda c: iter([rec("5", "17"), rec("99", "99"), rec("2", "30")])   # unknown, impossible dates
+    obj.refresh(conn, client=object())
+    assert conn.execute("SELECT count(*) FROM clean.fars_crashes").fetchone()[0] == 1
+
+
+def test_post_check_failure_does_not_turn_a_good_load_into_a_failure(conn):
+    ld, recs = fixture_loader("fra_accidents", "fra_accidents.json")
+    def boom(c): raise RuntimeError("check exploded")
+    ld.post_check = boom
+    assert ld.refresh(conn, client=object()).status == "loaded"
+    status, detail = conn.execute("SELECT status, detail FROM refresh_log ORDER BY id DESC LIMIT 1").fetchone()
+    assert status == "loaded" and "could not run" in detail
+
+
+def test_stb_warns_separately_for_undated_rows(conn):
+    ld, recs = fixture_loader("stb_ep724", "stb_ep724.json")
+    bad = dict(recs[0], report_period_start_date_analytics="not a date")
+    ld.fetch = lambda client: iter(recs + [bad])
+    ld.refresh(conn, client=object())
+    (detail,) = conn.execute("SELECT detail FROM refresh_log WHERE status='loaded' ORDER BY id DESC LIMIT 1").fetchone()
+    assert "unparseable week start" in detail
+
+
+def test_socrata_final_retryable_failure_is_a_real_http_error():
+    import httpx
+    calls = []
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(503)
+    ld = REGISTRY["fra_accidents"]
+    import railkit.sources.socrata as soc
+    orig, soc.time.sleep = soc.time.sleep, lambda s: None
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            ld._get(httpx.Client(transport=httpx.MockTransport(handler)), "https://x.test/r.json")
+    finally:
+        soc.time.sleep = orig
+    assert len(calls) == 5

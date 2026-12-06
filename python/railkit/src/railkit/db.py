@@ -35,12 +35,14 @@ def migrate(conn: psycopg.Connection, directory: Path | None = None) -> list[str
             "(name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
         )
     done = {r[0] for r in conn.execute("SELECT name FROM public.schema_migrations")}
+    conn.commit()
     for f in sorted(directory.glob("*.sql")):
         if f.name in done:
             continue
         with conn.transaction():
             conn.execute(f.read_text())
             conn.execute("INSERT INTO public.schema_migrations (name) VALUES (%s)", (f.name,))
+        conn.commit()   # each migration is durable on its own; a later failure cannot undo it
         applied.append(f.name)
     return applied
 

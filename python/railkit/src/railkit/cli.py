@@ -70,7 +70,7 @@ def main(argv=None) -> None:
             conn.commit()
             print(f"wrote {len(links)} links at threshold {a.threshold}")
         elif a.cmd == "status":
-            q = ("SELECT DISTINCT ON (source) source,status,row_count,source_version,fetched_at "
+            q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")
             for row in conn.execute(q):
                 print(*row, sep="  ")

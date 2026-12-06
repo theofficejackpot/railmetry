@@ -62,7 +62,15 @@ class Loader(ABC):
                 return LoadResult(self.name, "skipped", last[1] or 0, version)
             prev_rows = last[1] if last else None
             rows = self._load(conn, client, prev_rows)
-            self._log(conn, "loaded", version, rows, self.post_check(conn))
+            # The data is live and committed once _load returns. A failing quality check must not
+            # turn a successful load into a logged failure (which would also defeat change detection).
+            try:
+                detail = self.post_check(conn)
+            except Exception as e:
+                conn.rollback()
+                detail = f"post-load check could not run: {type(e).__name__}: {e}"[:500]
+                log.warning("%s: %s", self.name, detail)
+            self._log(conn, "loaded", version, rows, detail)
             return LoadResult(self.name, "loaded", rows, version)
         except Exception as e:
             conn.rollback()
@@ -92,6 +100,7 @@ class Loader(ABC):
             if prev_rows and n < prev_rows * MIN_RATIO:
                 raise SchemaDrift(f"{self.name}: got {n} rows vs {prev_rows} previously; refusing to replace")
             conn.execute(f"REFRESH MATERIALIZED VIEW {self.clean_view}")
+        conn.commit()   # make the load durable before any follow-up check or log write
         return n
 
     def _check_schema(self, seen: set[str]) -> None:

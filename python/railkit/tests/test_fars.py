@@ -37,3 +37,10 @@ def test_fars_renamed_column_raises_schema_drift():
     ld, client = loader_for(zip_with(header, ["1,2023,1,1,1,1,1,A,1,C,1,1,1,0000000,x,r,t"]))
     with pytest.raises(SchemaDrift):
         list(ld.fetch(client))
+
+
+def test_fars_missing_month_column_raises_schema_drift():
+    header = [h for h in FULL if h != "MONTH"]
+    ld, client = loader_for(zip_with(header, ["1,2023,1,1,1,1,A,1,C,1,1,1,0000000,x,r,t"]))
+    with pytest.raises(SchemaDrift):
+        list(ld.fetch(client))

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Iterator
 
-from railkit.sources.base import Loader
+from railkit.sources.base import Loader, log
 
 BASE = "https://opendata.stb.gov/api/explore/v2.1/catalog/datasets/ep724-public-data"
 
@@ -34,10 +34,25 @@ class StbEp724Loader(Loader):
                     yield json.loads(line)
 
     def post_check(self, conn) -> str | None:
-        (raw,) = conn.execute("SELECT count(*) FROM raw.stb_ep724").fetchone()
-        (clean,) = conn.execute("SELECT count(*) FROM clean.stb_ep724").fetchone()
-        if raw != clean:
-            return (f"WARNING: {raw - clean} rows collapsed by duplicate (railroad, measure, "
-                    "sub-measure, week) keys; the portal has no amendment flag, so which value "
-                    "is newer is unknown")
-        return None
+        (dups,) = conn.execute(
+            """SELECT coalesce(sum(n - 1), 0) FROM (
+                   SELECT count(*) n FROM (
+                       SELECT payload->>'railroad_mark' r, payload->>'measure_name_analytics' m,
+                              coalesce(payload->>'sub_measure_analytics','') s,
+                              payload->>'report_period_start_date_analytics' d
+                       FROM raw.stb_ep724) k
+                   GROUP BY r, m, s, d HAVING count(*) > 1) g""").fetchone()
+        (undated,) = conn.execute(
+            "SELECT count(*) FROM raw.stb_ep724 WHERE public.try_date(payload->>'report_period_start_date_analytics') IS NULL"
+        ).fetchone()
+        warnings = []
+        if dups:
+            warnings.append(f"{dups} rows share a (railroad, measure, sub-measure, week) key; the portal has "
+                            "no amendment flag, so which value is newer is unknown")
+        if undated:
+            warnings.append(f"{undated} rows have an unparseable week start and are excluded from clean.stb_ep724")
+        if not warnings:
+            return None
+        msg = "WARNING: " + "; ".join(warnings)
+        log.warning("stb_ep724: %s", msg)
+        return msg

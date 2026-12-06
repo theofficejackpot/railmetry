@@ -33,6 +33,7 @@ WHERE f.latitude IS NOT NULL
 """
 
 Pair = dict  # row dict from CAND_SQL
+MIN_LABELLED = 10  # refuse to fit weights from fewer labelled pairs than this
 
 
 def levels(p: Pair) -> tuple:
@@ -75,6 +76,11 @@ def fit(pairs: list[Pair], n_fields: int = 4, alpha: float = 0.5) -> FSModel:
     Caveat: ID-coded crashes may be easier than the rest, so m may be optimistic for them.
     """
     pairs = [p for p in pairs if p["rail_crossing_id"] is not None]
+    n_true = sum(is_true_match(p) for p in pairs)
+    if n_true < MIN_LABELLED or len(pairs) - n_true < MIN_LABELLED:
+        raise ValueError(
+            f"need at least {MIN_LABELLED} labelled true and non-match pairs to estimate weights; "
+            f"got {n_true} true / {len(pairs) - n_true} non-match. Widen the training years.")
     m = [defaultdict(float) for _ in range(n_fields)]
     u = [defaultdict(float) for _ in range(n_fields)]
     nm = nu = 0
