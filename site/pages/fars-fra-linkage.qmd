@@ -1,0 +1,94 @@
+---
+title: "FARS-FRA Linkage Study"
+---
+
+Two federal systems record the same fatal crashes at railroad crossings: NHTSA's **FARS** (all
+fatal road crashes) and FRA's **Form 57** (highway-rail incidents). They share no reliable key.
+This study links them on date, clock time, location and fatality count, and measures how well the
+linkage works.
+
+```{r}
+#| label: setup
+library(railkit); library(dplyr); library(ggplot2)
+con <- rk_connect()
+ev <- DBI::dbGetQuery(con, "SELECT * FROM mart.fars_fra_eval ORDER BY threshold")
+dq <- DBI::dbGetQuery(con, "
+  WITH lab AS (SELECT year, st_case, crash_date, rail_crossing_id FROM clean.fars_crashes
+               WHERE rail_crossing_id IS NOT NULL AND year BETWEEN 2020 AND 2024)
+  SELECT count(*)::int AS labelled,
+    (count(*) FILTER (WHERE EXISTS (SELECT 1 FROM raw.fra_crossing_incidents r
+        WHERE r.payload->>'gradecrossingid' = lab.rail_crossing_id
+          AND abs(public.try_date(r.payload->>'date') - lab.crash_date) <= 1)))::int AS has_any_fra,
+    (count(*) FILTER (WHERE EXISTS (SELECT 1 FROM mart.fra_fatal_crossing_incidents i
+        WHERE i.crossing_id = lab.rail_crossing_id AND abs(i.incident_date - lab.crash_date) <= 1)))::int AS has_fatal_fra
+  FROM lab")
+unl <- DBI::dbGetQuery(con, "
+  SELECT l.year, f.crash_date, f.state_name, f.city, round(l.dist_km::numeric,2) AS dist_km,
+         round(l.score::numeric,1) AS score, l.reportkey, f.fatals
+  FROM mart.fars_fra_links l JOIN clean.fars_crashes f USING (year, st_case)
+  WHERE NOT l.id_confirmed ORDER BY l.score DESC")
+tot <- DBI::dbGetQuery(con, "SELECT count(*)::int AS n, count(*) FILTER (WHERE NOT id_confirmed)::int AS unl FROM mart.fars_fra_links")
+DBI::dbDisconnect(con)
+e0 <- ev[ev$threshold == 0, ]
+```
+
+## The trick: a labelled truth set
+
+FARS has a field, `RAIL`, that holds the FRA crossing ID when the crash is coded at a crossing.
+Where it is filled, we *know* which crossing the crash belongs to. So we:
+
+1. **Hide the ID** from the matcher and ask it to find the FRA record using only date, time,
+   distance and fatalities.
+2. **Fit on early years** (2015-`r e0$train_end`) and **test on later years**, so the evaluation
+   is honest.
+3. **Apply** the matcher to crashes that have no ID.
+
+## Method (Fellegi-Sunter, in plain terms)
+
+Each candidate pair (a FARS crash and a fatal FRA incident within 1 day and 5 km) is compared on
+four fields: distance, day difference, clock-time difference, and fatality count. Each field has
+a few agreement levels, and each level gets a weight `log2(m/u)`: *m* is how often that level occurs
+among true matches, *u* how often among non-matches. A pair's score is the sum of its weights.
+Links are assigned one-to-one, best score first, so one FRA record is never claimed by two crashes.
+
+## Results on held-out years
+
+```{r}
+ev |> transmute(Threshold = threshold, `Labelled crashes` = labelled_crashes, Linked = linked,
+                Correct = correct, Precision = round(precision, 3), Recall = round(recall, 3)) |>
+  knitr::kable()
+```
+
+Raising the threshold trades recall for precision. At threshold 0 the matcher recovers
+**`r round(100 * e0$recall)`%** of the true links with **`r round(100 * e0$precision, 1)`%**
+precision on crashes where we can check the answer.
+
+## Data-quality finding
+
+Among the `r dq$labelled` FARS crashes in 2020-2024 coded at a rail crossing, only
+**`r dq$has_fatal_fra`** (`r round(100 * dq$has_fatal_fra / dq$labelled)`%) have an FRA Form 57
+record at the same crossing, within a day, that reports a crossing-user death
+(`r dq$has_any_fra` have any FRA record that day). The rest are likely crashes with no train
+involved (e.g. a vehicle hitting crossing equipment) or incidents FRA did not receive, and we
+cannot tell which from these tables alone.
+
+## Links found without an ID
+
+The matcher links **`r tot$unl`** more FARS crashes that carry no crossing ID to FRA fatal
+incidents (`r tot$n` links in total). These are candidates for crashes that involved a train but
+were not coded at a crossing in FARS. They are *unverified*: precision is only measured where an ID
+exists, and ID-coded crashes are probably easier than the rest. Highest-scoring examples, listed
+for manual review:
+
+```{r}
+unl |> head(10) |> transmute(Year = year, Date = crash_date, State = state_name, City = city,
+                             `Distance (km)` = dist_km, Score = score, `FRA report` = reportkey) |>
+  knitr::kable()
+```
+
+## Limits
+
+- Evaluation covers only crashes with an ID, which may not resemble crashes without one.
+- FRA locations are the *crossing's* coordinates, not the crash's; FARS gives the crash point.
+- Weights are estimated from 2015-`r e0$train_end` and applied to all years.
+- Only fatal crashes are linked, so the fatality-count field is informative by construction.

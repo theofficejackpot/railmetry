@@ -1,0 +1,51 @@
+import datetime as dt
+
+from railkit import linkage as L
+
+D = dt.date(2020, 5, 1)
+
+
+def pair(rail_id, crossing, dist, hour, fra_time, fatals=1, killed=1, key="R1", case=1, fra_date=D):
+    return dict(year=2020, st_case=case, crash_date=D, hour=hour, minute=0, fatals=fatals,
+                rail_crossing_id=rail_id, reportkey=key, crossing_id=crossing,
+                incident_date=fra_date, incident_time=fra_time, users_killed=killed, dist_km=dist)
+
+
+def synthetic():
+    t = dt.time
+    pairs = []
+    for i in range(40):  # true matches: close, same day, same time, same fatals
+        pairs.append(pair(f"X{i}", f"X{i}", 0.05, 14, t(14, 5), key=f"R{i}", case=i))
+    for i in range(40):  # decoys near the same crossing: farther, other day or time
+        pairs.append(pair(f"X{i}", f"Z{i}", 2.5, 3, t(22, 0), key=f"D{i}", case=i,
+                          fra_date=D + dt.timedelta(days=1), fatals=2))
+    return pairs
+
+
+def test_levels_bins():
+    p = pair(None, "A", 0.3, 14, dt.time(14, 30))
+    assert L.levels(p) == (1, 0, 1, 1)
+    assert L.levels(pair(None, "A", 0.05, None, None))[2] == 3     # missing time is its own level
+
+
+def test_fit_gives_positive_weight_to_agreement_and_negative_to_disagreement():
+    m = L.fit(synthetic())
+    close = pair(None, "A", 0.05, 14, dt.time(14, 0))
+    far = pair(None, "A", 2.5, 3, dt.time(22, 0), fatals=2, fra_date=D + dt.timedelta(days=1))
+    assert m.score(close) > 0 > m.score(far)
+
+
+def test_evaluate_recovers_truth_with_id_hidden_from_scoring():
+    pairs = synthetic()
+    m = L.fit(pairs)
+    ev = L.evaluate(pairs, m, threshold=0)
+    assert ev["recall"] == 1.0 and ev["precision"] == 1.0
+    assert ev["labelled_crashes"] == 40
+
+
+def test_assignment_is_one_to_one():
+    pairs = synthetic()
+    # two FARS crashes both closest to the same FRA record: only the better one may take it
+    pairs.append(pair(None, "X0", 0.2, 14, dt.time(14, 5), key="R0", case=999))
+    links = L.assign(pairs, L.fit(pairs), threshold=0)
+    assert len({v["reportkey"] for v in links.values()}) == len(links)

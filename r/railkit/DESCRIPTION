@@ -1,0 +1,11 @@
+Package: railkit
+Title: Read Rail Safety and Service Data Loaded by the Python Side of railkit
+Version: 0.0.1
+Description: Thin DBI helpers returning tibbles from the clean.* tables that
+    the Python ingestion layer maintains. Official US federal data only. Not
+    affiliated with any railroad.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Imports: DBI, RPostgres, dplyr, dbplyr, forecast, stats, MASS, xgboost
+Suggests: testthat (>= 3.0.0)
+Config/testthat/edition: 3

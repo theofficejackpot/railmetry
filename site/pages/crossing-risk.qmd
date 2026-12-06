@@ -1,0 +1,124 @@
+---
+title: "Crossing Risk"
+---
+
+Which highway-rail grade crossings have the most incidents, and can we rank them ahead of time?
+This page fits three count models to FRA crossing incident reports and tests them on **years the
+models never saw**. Read the [methods note](../methods.qmd#what-risk-means-here) before using any
+number here: scores rank locations for review, they are not safety findings.
+
+```{r}
+#| label: setup
+library(railkit); library(dplyr); library(ggplot2)
+con <- rk_connect()
+panel <- DBI::dbGetQuery(con, "SELECT * FROM mart.crossing_counts")
+DBI::dbDisconnect(con)
+train <- 2015:2021; test <- 2022:2025
+d <- rk_crossing_frame(panel, train, test)
+m <- rk_fit_crossing_models(d)
+pred <- rk_predict_crossings(m, d)
+ev <- rk_evaluate(pred, d)
+```
+
+## Setup
+
+- **Unit:** `r format(nrow(d), big.mark = ",")` open crossings with coordinates.
+- **Train window:** `r min(train)`-`r max(train)` (`r format(sum(d$y_train), big.mark = ",")` incidents).
+  **Held-out window:** `r min(test)`-`r max(test)` (`r format(sum(d$y_test), big.mark = ",")` incidents).
+  The split is by *time*, because the real question is "does it rank next year's risky crossings?"
+- `r round(100 * mean(d$y_train == 0), 1)`% of crossings had no incident in the training window.
+
+## Why negative binomial, not Poisson
+
+```{r}
+disp <- round(m$dispersion, 2); theta <- round(m$nb$theta, 2)
+```
+
+A Poisson model assumes variance equals the mean. Here the Pearson dispersion statistic is
+**`r disp`** (1 would be consistent with Poisson), so Poisson understates uncertainty: crossings
+differ in ways the inventory does not measure. The negative binomial adds a dispersion parameter
+(theta = `r theta`) for that unexplained site-to-site variation. We did not add zero-inflation:
+most crossings are simply low-risk, and the NB already accommodates many zeros; excess zeros would
+need both a diagnostic and a physical story.
+
+### What drives incidents (negative binomial)
+
+```{r}
+co <- summary(m$nb)$coefficients
+tab <- data.frame(term = rownames(co), rr = exp(co[, 1]),
+                  lo = exp(co[, 1] - 1.96 * co[, 2]), hi = exp(co[, 1] + 1.96 * co[, 2]))
+tab <- tab[tab$term != "(Intercept)", ]
+rownames(tab) <- NULL
+tab$term <- recode(tab$term,
+                   log_trains = "Trains/day (rate ratio per 2.7x more trains)",
+                   log_aadt = "Road traffic AADT (rate ratio per 2.7x more traffic)",
+                   aadt_missingTRUE = "Road traffic count missing",
+                   signalYes = "Signs/signals recorded (vs. none)", signalUnknown = "Signs/signals unknown",
+                   `gates3 Quad` = "Gates: 3 quadrants (vs. 2)", `gates4 Quad` = "Gates: 4 quadrants (vs. 2)",
+                   gatesUnknown = "Gates: unknown (vs. 2)")
+tab |> mutate(across(c(rr, lo, hi), ~ round(.x, 2))) |>
+  rename(`Rate ratio` = rr, `95% low` = lo, `95% high` = hi, Term = term) |> knitr::kable()
+```
+
+Rate ratios above 1 mean more incidents. The two exposure terms are elasticities: a doubling of
+daily trains is associated with roughly `r round(2^coef(m$nb)["log_trains"], 1)`x the incidents, a
+doubling of road traffic with `r round(2^coef(m$nb)["log_aadt"], 1)`x, holding the rest fixed.
+Warning-device effects here are *associations in observational data*, confounded by the fact that
+busier crossings get better protection; they are not estimates of what a gate would do.
+
+## Does it rank next year's risky crossings?
+
+```{r}
+#| label: fig-capture
+#| fig-cap: "Share of all held-out incidents that occurred at the crossings each model ranked in its top 1%, 5% and 10%. 'Exposure only' ranks by trains x road traffic."
+cap <- ev$capture |>
+  mutate(model = recode(model, pois = "Poisson", nb = "Negative binomial", xgb = "XGBoost",
+                        exposure_only = "Exposure only (trains x AADT)"),
+         top = factor(paste0("Top ", 100 * top, "%"), levels = paste0("Top ", c(1, 5, 10), "%")))
+ggplot(cap, aes(top, capture, fill = model)) + geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = "Held-out incidents captured", fill = NULL) + theme_minimal()
+```
+
+```{r}
+ev$deviance |>
+  mutate(model = recode(model, pois = "Poisson", nb = "Negative binomial", xgb = "XGBoost"),
+         poisson_deviance = round(poisson_deviance, 4)) |>
+  rename(Model = model, `Held-out Poisson deviance (lower is better)` = poisson_deviance) |>
+  knitr::kable()
+```
+
+**Interpretable vs. predictive.** The negative binomial *explains* (rate ratios, honest
+uncertainty). XGBoost *ranks*: it captures more held-out incidents in the top slices and has the
+lowest held-out deviance, which matters if the job is choosing which crossings to review first.
+Both beat the simple exposure ranking, so the extra inputs earn their place. Poisson and negative
+binomial give nearly the same point predictions; the negative binomial's advantage is correct
+standard errors, not better ranking.
+
+## Highest-ranked crossings (XGBoost, expected incidents per year)
+
+```{r}
+top <- d |> select(crossing_id, state, latitude, longitude, trains_per_day, aadt, y_train, y_test) |>
+  mutate(expected_per_year = pred$xgb) |>
+  arrange(desc(expected_per_year)) |> head(15)
+top |> transmute(`Crossing ID` = crossing_id, State = state, `Trains/day` = trains_per_day,
+                 AADT = aadt, `Incidents 2015-21` = y_train, `Incidents 2022-25` = y_test,
+                 `Expected/yr` = round(expected_per_year, 2)) |> knitr::kable()
+```
+
+```{r}
+#| fig-cap: "The 400 highest-ranked crossings (XGBoost). Location only; ranks are for review, not findings."
+usa <- map_data("state")
+t400 <- d |> mutate(score = pred$xgb) |> arrange(desc(score)) |> head(400)
+ggplot() + geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey95", colour = "grey75", linewidth = .2) +
+  geom_point(data = t400, aes(longitude, latitude, size = score), alpha = .5, colour = "firebrick") +
+  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + theme_void() + theme(legend.position = "none")
+```
+
+## Limits
+
+- Trains per day and traffic counts are the **current** inventory values, applied to past years.
+- Only incidents at crossings in today's open inventory are counted; closed crossings are excluded.
+- A model that ranks crossings by past incidents partly rediscovers known problem crossings;
+  mitigation already applied after past incidents can lower real risk below the score.
+- Counts are from FRA-reportable incidents; unreported near-misses are invisible.

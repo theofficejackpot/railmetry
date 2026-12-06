@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# One-time provisioning for a fresh Ubuntu 24.04 DigitalOcean droplet (~4 GB RAM).
+# Run as root:  DOMAIN=example.com EMAIL=you@example.com DEPLOY_PUBKEY="ssh-ed25519 AAAA..." bash setup.sh
+# Idempotent where practical. READ IT FIRST: it changes SSH, firewall and users.
+set -euo pipefail
+: "${DOMAIN:?set DOMAIN}"; : "${EMAIL:?set EMAIL (for the Lets Encrypt account)}"; : "${DEPLOY_PUBKEY:?set DEPLOY_PUBKEY (GitHub Actions deploy key, public half)}"
+APP_USER=railkit; APP_DIR=/srv/railkit
+export DEBIAN_FRONTEND=noninteractive
+
+echo "== base packages"
+apt-get update -y && apt-get upgrade -y
+apt-get install -y ufw fail2ban unattended-upgrades nginx certbot python3-certbot-nginx \
+  postgresql postgresql-contrib postgresql-16-postgis-3 \
+  r-base r-base-dev gdebi-core curl git rsync build-essential libpq-dev \
+  libcurl4-openssl-dev libssl-dev libxml2-dev libudunits2-dev libgdal-dev
+
+echo "== uv (python)"
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
+echo "== app user + dirs"
+id -u $APP_USER >/dev/null 2>&1 || adduser --disabled-password --gecos "" $APP_USER
+install -d -o $APP_USER -g $APP_USER $APP_DIR $APP_DIR/site $APP_DIR/repo /var/backups/railkit
+install -d -m 700 -o $APP_USER -g $APP_USER /home/$APP_USER/.ssh
+grep -qF "$DEPLOY_PUBKEY" /home/$APP_USER/.ssh/authorized_keys 2>/dev/null || \
+  echo "restrict,command=\"/srv/railkit/repo/deploy/deploy-hook.sh\" $DEPLOY_PUBKEY" >> /home/$APP_USER/.ssh/authorized_keys
+chown $APP_USER:$APP_USER /home/$APP_USER/.ssh/authorized_keys; chmod 600 /home/$APP_USER/.ssh/authorized_keys
+
+echo "== postgres: db + role (peer auth via the railkit unix user; no network listener)"
+[ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='$APP_USER'")" = 1 ] || sudo -u postgres createuser "$APP_USER"
+[ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='railkit'")" = 1 ] || sudo -u postgres createdb -O "$APP_USER" railkit
+sudo -u postgres psql -d railkit -c "CREATE EXTENSION IF NOT EXISTS postgis;"
+sed -i "s/^#\?listen_addresses.*/listen_addresses = ''/" /etc/postgresql/16/main/postgresql.conf   # unix socket only
+systemctl restart postgresql
+
+echo "== shiny server (open source)"
+if ! command -v shiny-server >/dev/null; then
+  Rscript -e 'install.packages(c("shiny","rmarkdown"), repos="https://cloud.r-project.org")'
+  echo "!! Install the current shiny-server .deb from posit.co/download/shiny-server, then: systemctl enable --now shiny-server"
+fi
+
+echo "== firewall + ssh hardening"
+ufw default deny incoming; ufw default allow outgoing
+ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp
+ufw --force enable
+cat >/etc/ssh/sshd_config.d/99-railkit.conf <<'SSH'
+PasswordAuthentication no
+PermitRootLogin prohibit-password
+KbdInteractiveAuthentication no
+SSH
+systemctl reload ssh
+systemctl enable --now fail2ban unattended-upgrades
+
+echo "== nginx + TLS"
+install -m 644 "$(dirname "$0")/nginx/railkit.conf" /etc/nginx/sites-available/railkit.conf
+sed -i "s/__DOMAIN__/$DOMAIN/g" /etc/nginx/sites-available/railkit.conf
+ln -sf /etc/nginx/sites-available/railkit.conf /etc/nginx/sites-enabled/railkit.conf
+rm -f /etc/nginx/sites-enabled/default
+nginx -t && systemctl reload nginx
+certbot --nginx -d "$DOMAIN" -m "$EMAIL" --agree-tos --non-interactive --redirect
+
+echo "== systemd units"
+for u in railkit-refresh.service railkit-refresh.timer railkit-backup.service railkit-backup.timer railkit-notify@.service; do
+  install -m 644 "$(dirname "$0")/systemd/$u" /etc/systemd/system/$u
+done
+systemctl daemon-reload
+systemctl enable --now railkit-refresh.timer railkit-backup.timer
+
+echo "== done. Next: add uptime monitor for https://$DOMAIN, then push to main to trigger the first deploy."

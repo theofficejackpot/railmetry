@@ -1,0 +1,83 @@
+---
+title: "Rail Service Pulse"
+---
+
+Weekly **system-level** average train speed and terminal dwell for the Class I railroads that
+report to the STB (EP 724), with an 8-week baseline forecast, anomaly flags, and a national
+disaster overlay. Updated weekly.
+
+```{r}
+#| label: setup
+library(railkit); library(dplyr); library(tidyr); library(ggplot2)
+con <- rk_connect()
+rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")      # full-history reporters; see methods note
+raw <- read_stb(con) |>
+  filter(sub_measure == "System", railroad_mark %in% rrs,
+         measure %in% c("average_train_speed", "average_terminal_dwell_time"),
+         period_start >= as.Date("2017-03-01")) |>
+  select(railroad_mark, measure, period_start, value) |> collect()
+
+# Disaster overlay: weeks in which >= 5 states had a new declaration for a weather-type disaster.
+weather <- c("Hurricane", "Tropical Storm", "Winter Storm", "Severe Storm", "Flood", "Tornado",
+             "Straight-Line Winds", "Snowstorm", "Severe Ice Storm", "Coastal Storm", "Typhoon")
+fema <- DBI::dbGetQuery(con, sprintf(
+  "SELECT date_trunc('week', begin_date)::date AS wk, count(DISTINCT state) AS states
+     FROM clean.fema_declarations
+    WHERE incident_type IN (%s) AND begin_date >= '2017-01-01'
+ GROUP BY 1 HAVING count(DISTINCT state) >= 5",
+  paste0("'", weather, "'", collapse = ",")))
+DBI::dbDisconnect(con)
+
+runs <- raw |>
+  group_by(railroad_mark, measure) |> group_split() |>
+  lapply(function(g) {
+    out <- rk_pulse(g)
+    key <- g[1, c("railroad_mark", "measure")]
+    list(h = cbind(key, out$history), f = cbind(key, out$forecast))
+  })
+hist <- bind_rows(lapply(runs, `[[`, "h"))
+fcst <- bind_rows(lapply(runs, `[[`, "f"))
+lab <- c(average_train_speed = "Average train speed (mph)",
+         average_terminal_dwell_time = "Terminal dwell (hours)")
+```
+
+```{r}
+#| label: fig-pulse
+#| fig-height: 9
+#| fig-cap: "Weekly system averages since 2023 with 8-week forecast (80% / 95% bands). Red points are anomalies; shaded columns are weeks with new weather-disaster declarations in 5+ states."
+recent <- hist |> filter(period_start >= as.Date("2023-01-01"))
+ov <- fema |> filter(wk >= as.Date("2023-01-01")) |> mutate(wk_end = wk + 7)
+ggplot() +
+  geom_rect(data = ov, aes(xmin = wk, xmax = wk_end, ymin = -Inf, ymax = Inf),
+            fill = "steelblue", alpha = 0.35) +
+  geom_ribbon(data = fcst, aes(period_start, ymin = lo95, ymax = hi95), alpha = 0.15) +
+  geom_ribbon(data = fcst, aes(period_start, ymin = lo80, ymax = hi80), alpha = 0.25) +
+  geom_line(data = fcst, aes(period_start, mean), linetype = "dashed") +
+  geom_line(data = recent, aes(period_start, value)) +
+  geom_point(data = filter(recent, anomaly), aes(period_start, value), colour = "red3", size = 1.6) +
+  facet_grid(measure ~ railroad_mark, scales = "free_y", labeller = labeller(measure = lab)) +
+  coord_cartesian(xlim = c(as.Date("2023-01-01"), max(fcst$period_start))) +
+  labs(x = NULL, y = NULL, caption = "Source: STB EP 724, FEMA OpenFEMA. 'System' series as reported by each railroad.") +
+  theme_minimal(base_size = 10) + theme(strip.text.y = element_text(size = 8))
+```
+
+## Latest anomalies
+
+```{r}
+hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
+  transmute(Railroad = railroad_mark, Measure = lab[measure], Week = period_start,
+            Value = round(value, 1), `Robust z` = round(z, 1)) |>
+  arrange(desc(Week)) |> head(15) |> knitr::kable()
+```
+
+## How to read this
+
+- **Anomaly** = the week's value is more than 3.5 robust standard deviations from what trend and
+  annual seasonality predict (robust STL decomposition, MAD-based). Flags mark unusual weeks to look
+  at, not causes.
+- **Forecast** = STL + ETS baseline with 80% and 95% intervals. It extrapolates history and knows
+  nothing about planned events; treat it as a reference line.
+- **Disaster overlay** = national count of states with new weather-type FEMA declarations that
+  week. It is context, not attribution: a hurricane in Florida does not slow a Midwest railroad.
+- **Railroads shown**: BNSF, UP, CSXT, NS, CN, the ones with continuous reporting since 2017.
+  CP and KCS stopped reporting separately in 2025 when CPKC replaced them, so they are excluded.

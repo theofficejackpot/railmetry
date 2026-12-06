@@ -1,0 +1,50 @@
+---
+title: "Methods & data"
+---
+
+## Principles
+
+- **Official sources only**, through official APIs or bulk downloads. No scraping.
+- Raw records are stored verbatim with provenance (source, upstream version, fetch time); typed
+  tables are derived from them in SQL, so every number can be traced back.
+- Every pull is validated: schema drift or a suspiciously small download aborts the load and keeps
+  the previous data.
+
+## Sources
+
+| Source | Provider | Used for |
+|---|---|---|
+| Rail equipment accidents (Form 54) | FRA | Derailments, damage, hazmat release |
+| Highway-rail incidents (Form 57) | FRA | Crossing collisions |
+| Crossing inventory (Form 71) | FRA | Crossing attributes and exposure |
+| Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online |
+| North American Rail Network lines | BTS | Network map |
+| Storm Events, AORC hourly weather | NOAA | Weather effects |
+| Disaster declarations | FEMA | Disruption overlay |
+| Fatality Analysis Reporting System | NHTSA | Crash linkage study |
+
+## Known data caveats
+
+- FRA accident coordinates exist for only about a third of Form 54 records; other records are
+  located by state and county.
+- The crossing inventory holds **current** values (trains per day, traffic counts), not the values
+  at the time of an older incident, so exposure for historical years is approximate.
+- STB metrics were restated when CPKC replaced CP and KCS reporting; railroads can amend weekly
+  values, and the latest value wins.
+
+## What "risk" means here
+
+A crossing risk score is a model's estimate of expected incident frequency from historical reports.
+It ranks locations for further review. It is not an inspection result or a prediction about a
+specific crossing or event.
+
+## From this demo to a production stack
+
+Postgres/PostGIS plays the warehouse role here (Snowflake or Databricks in an enterprise setting);
+systemd timers stand in for an orchestrator; the dashboards would be Tableau or Power BI. The
+modeling and data-quality logic carries over unchanged.
+
+::: {.disclaimer}
+Independent project. Not affiliated with any railroad, FRA, STB, or other agency. No railroad
+logos are used.
+:::

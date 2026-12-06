@@ -1,0 +1,16 @@
+# Deploying to the droplet (manual steps)
+
+1. Create an Ubuntu 24.04 droplet (about 4 GB RAM), add your SSH key, point a DNS A record at it.
+   Use a **dedicated** droplet, separate from other sites.
+2. Generate a deploy-only keypair: `ssh-keygen -t ed25519 -f deploy_key -N ""`.
+   Public half goes to `setup.sh`; private half becomes the GitHub secret `DEPLOY_SSH_KEY`.
+3. Clone the repo to `/srv/railkit/repo` and run as root:
+   `DOMAIN=... EMAIL=... DEPLOY_PUBKEY="$(cat deploy_key.pub)" bash deploy/setup.sh`
+4. Install Shiny Server (.deb from posit.co) and Quarto on the droplet; install the R packages
+   used by `site/` (DBI, RPostgres, dplyr, dbplyr, ggplot2, rmarkdown).
+5. GitHub repo secrets: `DEPLOY_SSH_KEY`, `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -H host`).
+6. Put `SOCRATA_APP_TOKEN` (and optional `ALERT_URL`, `RAILKIT_BACKUP_REMOTE`) in `/etc/railkit/env` (chmod 600).
+7. First load: `sudo -u railkit RAILKIT_DSN=postgresql:///railkit uv run --project python/railkit railkit refresh`.
+8. Add an external uptime monitor (e.g. UptimeRobot) for the site URL.
+9. Verify: `systemctl list-timers | grep railkit`; `deploy/backup.sh` then `deploy/restore-test.sh`;
+   `ufw status` shows only 22/80/443.

@@ -1,0 +1,15 @@
+[Unit]
+Description=railkit weekly data refresh (load sources, re-render site)
+After=postgresql.service network-online.target
+Wants=network-online.target
+OnFailure=railkit-notify@%n.service
+
+[Service]
+Type=oneshot
+User=railkit
+WorkingDirectory=/srv/railkit/repo
+Environment=RAILKIT_DSN=postgresql:///railkit
+EnvironmentFile=-/etc/railkit/env
+ExecStart=/usr/local/bin/uv run --project python/railkit railkit refresh
+ExecStartPost=/srv/railkit/repo/deploy/render-site.sh
+TimeoutStartSec=3h

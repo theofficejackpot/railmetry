@@ -1,0 +1,69 @@
+# --- secrets and credentials (never commit) ---
+.env
+.env.*
+*.env
+/etc/
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+deploy_key*
+*.pub
+secrets/
+.netrc
+.pgpass
+credentials*.json
+
+# --- local/private notes and assistant state ---
+.claude/
+.claude.local*
+CLAUDE.local.md
+docs/private/
+notes/
+*.private.md
+
+# --- data and database artifacts (large, re-downloadable, or derived) ---
+data/
+*.dump
+*.sql.gz
+*.parquet
+*.csv
+*.zip
+*.gz
+*.xlsx
+tiles/
+*.pmtiles
+!python/railkit/tests/fixtures/*.json
+
+# --- python ---
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# --- R / Quarto ---
+.Rproj.user/
+.Rhistory
+.RData
+.Rapp.history
+*.Rcheck/
+site/_site/
+site/.quarto/
+site/*_files/
+site/pages/*_files/
+**/*.knit.md
+**/*.rmarkdown
+/.quarto/
+
+# --- OS / editor ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log
+nohup.out

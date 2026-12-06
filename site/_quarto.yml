@@ -1,0 +1,29 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "railkit"
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - href: pages/service-pulse.qmd
+        text: Rail Service Pulse
+      - href: pages/crossing-risk.qmd
+        text: Crossing Risk
+      - href: pages/fars-fra-linkage.qmd
+        text: FARS-FRA Linkage
+      - href: methods.qmd
+        text: Methods & data
+  page-footer: "Independent open-source project. Not affiliated with any railroad or agency."
+
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    toc: true
+
+execute:
+  echo: false
+  warning: false

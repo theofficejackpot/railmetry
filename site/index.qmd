@@ -1,0 +1,23 @@
+---
+title: "railkit"
+subtitle: "An open rail data platform: official US data, live statistical models, optimization, and an AI agent"
+---
+
+railkit loads official federal rail data (FRA, STB, BTS and linked NOAA / NHTSA / FEMA sources) into
+PostGIS and publishes models on top of it, refreshed weekly on a single self-hosted server.
+
+| Page | Status |
+|---|---|
+| [Rail Service Pulse](pages/service-pulse.qmd): weekly speed and dwell, anomaly flags | Live |
+| [Crossing Risk](pages/crossing-risk.qmd): Poisson vs. negative binomial vs. XGBoost on ~242K crossings | Live (map layer next) |
+| Accident Explorer and hazmat release outcomes | Planned |
+| Blocking Lab: OR-Tools railroad blocking | Planned |
+| [FARS-FRA crash linkage study](pages/fars-fra-linkage.qmd): matching two federal crash databases with no shared ID | Live |
+| Ask the Rail Network (RAG + map queries) | Planned |
+
+Read [Methods & data](methods.qmd) for sources, caveats, and how to interpret anything labelled risk.
+
+::: {.disclaimer}
+Not affiliated with, endorsed by, or sponsored by any railroad or government agency.
+Outputs are historical statistics, not safety advice.
+:::
