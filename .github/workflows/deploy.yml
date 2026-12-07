@@ -5,8 +5,9 @@ on:
 concurrency: deploy
 jobs:
   deploy:
+    # Off until a dedicated server and its secrets exist: set the repository variable DEPLOY_ENABLED=true.
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
-    needs: []
     steps:
       - name: Deploy over SSH (forced command, deploy-only key)
         env:
