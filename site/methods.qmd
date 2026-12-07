@@ -18,7 +18,7 @@ title: "Methods & data"
 | Highway-rail incidents (Form 57) | FRA | Crossing collisions | Loaded |
 | Crossing inventory (Form 71) | FRA | Crossing attributes and exposure | Loaded |
 | Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online | Loaded |
-| Weekly EP 724 filings (one spreadsheet per railroad per week) | STB | Speed and dwell as filed, for the Backtest page | Loaded |
+| Weekly EP 724 filings (one spreadsheet per railroad per week) | STB | Speed and dwell as filed, for the Backtest page (no API: file links are read from STB's page) | Loaded |
 | North American Rail Network lines | BTS | Network map | Planned |
 | Storm Events, AORC hourly weather | NOAA | Weather effects | Planned |
 | Disaster declarations | FEMA | Disruption overlay | Loaded |

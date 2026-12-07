@@ -4,7 +4,7 @@ title: "Backtest"
 
 If you had stood at each week in the past with only what had been filed by then, how good would
 your forecasts and alerts have been? This page replays weekly train speed and terminal dwell for
-five Class I railroads, the same way a trading strategy is tested on price history.
+the Class I railroads, the same way a trading strategy is tested on price history.
 
 ```{r}
 #| label: setup
@@ -18,9 +18,13 @@ now <- read_stb(con) |>
 filed <- DBI::dbGetQuery(con, "
   SELECT DISTINCT ON (railroad_mark, week_began)
          railroad_mark, week_began AS period_start, system_speed_mph, system_dwell_hours
-    FROM clean.stb_filings ORDER BY railroad_mark, week_began, filing_date")
+    FROM clean.stb_filings ORDER BY railroad_mark, week_began, filing_date, fetched_at, url")
 DBI::dbDisconnect(con)
-have <- nrow(filed) > 0
+# A railroad is replayed only with enough history in both measures (just over two years).
+weeks <- table(filed$railroad_mark[!is.na(filed$system_speed_mph) & !is.na(filed$system_dwell_hours)])
+skipped <- setdiff(rrs, names(weeks)[weeks > 105])
+rrs <- setdiff(rrs, skipped)
+have <- length(rrs) > 0
 lab <- c(average_train_speed = "Train speed (mph)", average_terminal_dwell_time = "Terminal dwell (hours)")
 mlab <- c(last_value = "Same as this week", avg_8wk = "8-week average",
           last_year = "Same week last year", stl_ets = "Model (STL + ETS)")
@@ -29,7 +33,7 @@ mlab <- c(last_value = "Same as this week", avg_8wk = "8-week average",
 ```{r}
 #| results: asis
 #| eval: !expr "!have"
-cat("**No weekly filings loaded yet.** Run `railkit refresh --source stb_filings`, then render again.")
+cat("**Not enough weekly filings loaded yet.** Run `railkit refresh --source stb_filings`, then render again.")
 knitr::knit_exit()
 ```
 
@@ -50,6 +54,11 @@ runs <- lapply(seq_len(nrow(series)), function(i) {
 })
 fc <- bind_rows(lapply(runs, `[[`, "forecasts"))
 scores <- rk_score_forecasts(fc, by = "measure")
+```
+
+```{r}
+#| results: asis
+if (length(skipped)) cat("*Left out for lack of filed history: ", paste(skipped, collapse = ", "), ".*", sep = "")
 ```
 
 ## The rules of the game
@@ -153,8 +162,8 @@ alerts <- bind_rows(lapply(runs, function(r) {
   unusual <- !is.na(z) & (if (worse == "up") z > 3.5 else z < -3.5)
   flags <- c(lapply(c(.05, .10, .15), function(t) rk_rule_change(df, t, worse)), list(unusual))
   bind_rows(Map(function(name, flag) {
-    flag[df$period_start < min(r$flags$period_start)] <- FALSE
-    cbind(r$key, rule = name, rk_score_alerts(df, flag, worse, actual = r$actual))
+    cbind(r$key, rule = name, rk_score_alerts(df, flag, worse, actual = r$actual,
+                                              from = min(r$flags$period_start)))
   }, rules, flags))
 }))
 summ <- alerts |> group_by(measure, rule) |>
@@ -170,6 +179,7 @@ summ |> arrange(measure, match(rule, rules)) |>
 ```{r}
 #| results: asis
 r <- filter(summ, alerts >= 20) |> mutate(rate = hits / alerts)
+if (nrow(r) == 0) cat("No rule has 20 or more alerts yet, too few to judge.") else
 cat("Among rules with at least 20 alerts, the problem lasted after **", round(100 * min(r$rate)), "% to ",
     round(100 * max(r$rate)), "%** of alerts, against a base rate of ", round(100 * min(r$base)), "% to ",
     round(100 * max(r$base)), "%. ",

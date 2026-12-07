@@ -33,3 +33,12 @@ test_that("the change rule fires on a step and scoring separates lasting from br
   expect_equal(c(s2$alerts, s2$hits), c(1L, 0L))
   expect_false(any(rk_rule_change(step_up, 0.10, "down")))
 })
+
+test_that("weeks before `from` count neither as alerts nor in the base rate", {
+  step_up <- data.frame(period_start = weeks[1:40], value = c(rep(20, 20), rep(26, 20)))
+  flag <- rk_rule_change(step_up, 0.10, "up")
+  all_weeks <- rk_score_alerts(step_up, flag, "up")
+  late <- rk_score_alerts(step_up, flag, "up", from = weeks[30])
+  expect_lt(late$weeks_tested, all_weeks$weeks_tested)
+  expect_equal(late$base_hits, 0L)
+})

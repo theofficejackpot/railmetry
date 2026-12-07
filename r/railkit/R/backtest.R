@@ -134,10 +134,11 @@ rk_rule_change <- function(df, threshold = 0.10, direction = c("up", "down"), ba
 #'
 #' @param flag logical vector aligned with the date-ordered, non-missing rows of `df`
 #' @param actual series the outcome is measured on; defaults to `df`
+#' @param from count only weeks on or after this date (earlier rows still feed the baseline)
 #' @return one-row data frame: alerts, hits, weeks_tested, base_hits
 #' @export
 rk_score_alerts <- function(df, flag, direction = c("up", "down"), actual = df,
-                            margin = 0.05, hold_weeks = 4, baseline_weeks = 8) {
+                            margin = 0.05, hold_weeks = 4, baseline_weeks = 8, from = NULL) {
   direction <- match.arg(direction)
   df <- tidy_series(df)
   actual <- tidy_series(actual)
@@ -152,6 +153,7 @@ rk_score_alerts <- function(df, flag, direction = c("up", "down"), actual = df,
   change <- after / baseline - 1
   if (direction == "down") change <- -change
   testable <- !is.na(change)
+  if (!is.null(from)) testable <- testable & df$period_start >= from
   held <- testable & change >= margin
   counted <- logical(length(d))
   last <- -Inf

@@ -63,7 +63,7 @@ def test_loader_is_incremental_and_marks_csx_as_csxt(conn):
         return httpx.Response(200, content=sheet("2017-05-13", "2017-05-19"))
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    loader = f.StbFilingsLoader(delay=0)
+    loader = f.StbFilingsLoader(delay=0, today=dt.date(2017, 5, 30))
     assert loader.refresh(conn, client=client).status == "loaded"
     assert loader.refresh(conn, client=client).status == "skipped"
     assert len(downloads) == 1
@@ -76,3 +76,65 @@ def test_page_without_links_fails_loudly(conn):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html></html>")))
     with pytest.raises(SchemaDrift):
         f.StbFilingsLoader(delay=0).refresh(conn, client=client)
+
+
+def client_for(names, respond):
+    def handler(request):
+        if request.url.path.endswith("/rail-service-data/"):
+            return httpx.Response(200, text=page(names))
+        return respond(request)
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def stored(conn):
+    return conn.execute("SELECT count(*) FROM raw.stb_filings").fetchone()[0]
+
+
+def loader():
+    return f.StbFilingsLoader(delay=0, today=dt.date(2017, 5, 30))
+
+
+def test_error_page_is_not_stored_and_is_fetched_again(conn):
+    names = ["BNSF/bnsf_data_2017-05-24.xlsx", "UP/up_data_2017-05-24.xlsx"]
+    good = sheet("2017-05-13", "2017-05-19")
+    broken = client_for(names, lambda r: httpx.Response(200, content=good if "/UP/" in r.url.path else b"<html>busy</html>"))
+    loader().refresh(conn, client=broken)
+    assert stored(conn) == 1
+    loader().refresh(conn, client=client_for(names, lambda r: httpx.Response(200, content=good)))
+    assert stored(conn) == 2
+
+
+def test_network_errors_do_not_abort_the_run(conn):
+    names = ["BNSF/bnsf_data_2017-05-24.xlsx", "UP/up_data_2017-05-24.xlsx"]
+
+    def respond(request):
+        if "/BNSF/" in request.url.path:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, content=sheet("2017-05-13", "2017-05-19"))
+
+    assert loader().refresh(conn, client=client_for(names, respond)).rows == 1
+    assert conn.execute("SELECT count(*) FROM clean.stb_filings").fetchone()[0] == 1
+
+
+def test_a_small_weekly_batch_that_all_fails_raises(conn):
+    names = [f"{rr}/x_data_2017-05-24.xlsx" for rr in f.RAILROADS]
+    with pytest.raises(SchemaDrift, match="5 of 5"):
+        loader().refresh(conn, client=client_for(names, lambda r: httpx.Response(403)))
+
+
+def test_stalled_loading_raises_even_when_nothing_errors(conn):
+    names = ["UP/up_data_2017-05-24.xlsx"]
+    client = client_for(names, lambda r: httpx.Response(200, content=sheet("2017-05-13", "2017-05-19")))
+    with pytest.raises(SchemaDrift, match="newest readable filing"):
+        f.StbFilingsLoader(delay=0, today=dt.date(2017, 8, 1)).refresh(conn, client=client)
+
+
+def test_force_updates_the_view_even_if_stb_is_down(conn):
+    names = ["UP/up_data_2017-05-24.xlsx"]
+    loader().refresh(conn, client=client_for(names, lambda r: httpx.Response(200, content=sheet("2017-05-13", "2017-05-19"))))
+    conn.execute("""UPDATE raw.stb_filings SET payload = jsonb_set(payload, '{parsed,speed}', '1')""")
+    conn.commit()
+    down = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(503)))
+    with pytest.raises(httpx.HTTPStatusError):
+        loader().refresh(conn, force=True, client=down)
+    assert float(conn.execute("SELECT system_speed_mph FROM clean.stb_filings").fetchone()[0]) == 24.5

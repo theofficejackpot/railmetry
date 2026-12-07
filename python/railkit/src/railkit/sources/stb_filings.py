@@ -22,6 +22,7 @@ import time
 from typing import Iterable
 from urllib.parse import quote, unquote, urljoin
 
+import httpx
 import openpyxl
 import xlrd
 
@@ -33,6 +34,8 @@ FIRST_DATE = dt.date(2017, 3, 29)      # earlier files use a form with no system
 MAX_FAILURE_RATIO = 0.10                          # above this, assume the layout or links changed
 DELAY_SECONDS = 0.25                              # be gentle with stb.gov
 COMMIT_EVERY = 100
+ATTEMPTS = 3
+STALE_DAYS = 21                                   # filings are weekly; older means loading has stalled
 
 
 def list_filings(page_html: str) -> list[tuple[str, str, dt.date]]:
@@ -153,8 +156,9 @@ class StbFilingsLoader(Loader):
     clean_view = "clean.stb_filings"
     required_fields: set[str] = set()
 
-    def __init__(self, delay: float = DELAY_SECONDS):
+    def __init__(self, delay: float = DELAY_SECONDS, today: dt.date | None = None):
         self.delay = delay
+        self.today = today
 
     def upstream_version(self, client):      # pragma: no cover - refresh() is overridden
         return None
@@ -177,10 +181,15 @@ class StbFilingsLoader(Loader):
             have = {u for (u,) in conn.execute("SELECT url FROM raw.stb_filings")}
             new = [f for f in listed if f[0] not in have]
             fetched, failed = self._download(conn, client, new)
-            conn.execute("REFRESH MATERIALIZED VIEW clean.stb_filings")
-            conn.commit()
-            if len(new) >= 20 and failed > MAX_FAILURE_RATIO * len(new):
+            self._refresh_view(conn)
+            # A normal week is only about five files, so the floor is small.
+            if failed >= 3 and failed > MAX_FAILURE_RATIO * len(new):
                 raise SchemaDrift(f"stb_filings: {failed} of {len(new)} new filings could not be read")
+            (newest,) = conn.execute("SELECT max(filing_date) FROM clean.stb_filings").fetchone()
+            today = self.today or dt.date.today()
+            if newest is None or (today - newest).days > STALE_DAYS:
+                raise SchemaDrift(f"stb_filings: newest readable filing is {newest}; "
+                                  "check the STB page for a changed layout or links")
             (total,) = conn.execute("SELECT count(*) FROM raw.stb_filings").fetchone()
             (bad,) = conn.execute("SELECT count(*) FROM raw.stb_filings WHERE payload->'parsed' = 'null'").fetchone()
             detail = f"WARNING: {bad} stored filings could not be parsed" if bad else None
@@ -198,28 +207,46 @@ class StbFilingsLoader(Loader):
             if own:
                 client.close()
 
+    def _get(self, client, url):
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                return client.get(url)
+            except httpx.HTTPError as e:
+                log.warning("stb_filings: %s for %s (attempt %d)", type(e).__name__, url, attempt)
+                time.sleep(self.delay * 4 * attempt)
+        return None
+
     def _download(self, conn, client, new) -> tuple[int, int]:
+        """Store each readable file. Anything not stored is tried again on the next run."""
         fetched = failed = 0
         for i, (url, rr, date) in enumerate(new, 1):
-            r = client.get(url)
-            if r.status_code != 200:       # not stored, so it is retried next run
-                failed += 1
-                log.warning("stb_filings: HTTP %s for %s", r.status_code, url)
-                continue
-            payload = build_payload(r.content, date)
-            if payload["parsed"] is None:
-                failed += 1
-                log.warning("stb_filings: %s %s: %s", rr, date, payload["error"])
-            conn.execute(
-                "INSERT INTO raw.stb_filings (url,railroad,filing_date,sha256,payload) VALUES (%s,%s,%s,%s,%s)",
-                (url, rr, date, hashlib.sha256(r.content).hexdigest(), json.dumps(payload, default=str)))
-            fetched += 1
+            r = self._get(client, url)
+            if r is None or r.status_code != 200:
+                # STB's page carries a few permanently dead links, so a 404 is not a failure here;
+                # the staleness check covers the case where current files all go missing.
+                if r is None or r.status_code != 404:
+                    failed += 1
+                log.warning("stb_filings: HTTP %s for %s", getattr(r, "status_code", "error"), url)
+            else:
+                payload = build_payload(r.content, date)
+                if payload["parsed"] is None:
+                    failed += 1
+                    log.warning("stb_filings: %s %s: %s", rr, date, payload["error"])
+                if payload["rows"]:       # an unreadable body (error page, partial file) is not kept
+                    conn.execute(
+                        "INSERT INTO raw.stb_filings (url,railroad,filing_date,sha256,payload) VALUES (%s,%s,%s,%s,%s)",
+                        (url, rr, date, hashlib.sha256(r.content).hexdigest(), json.dumps(payload, default=str)))
+                    fetched += 1
             if i % COMMIT_EVERY == 0:
                 conn.commit()
                 log.info("stb_filings: %d/%d", i, len(new))
             time.sleep(self.delay)
         conn.commit()
         return fetched, failed
+
+    def _refresh_view(self, conn) -> None:
+        conn.execute("REFRESH MATERIALIZED VIEW clean.stb_filings")
+        conn.commit()
 
     def _reparse(self, conn) -> None:
         rows = conn.execute("SELECT url, filing_date, payload->'rows' FROM raw.stb_filings").fetchall()
@@ -230,3 +257,4 @@ class StbFilingsLoader(Loader):
                 payload = {"rows": cells, "parsed": None, "error": f"{type(e).__name__}: {e}"[:300]}
             conn.execute("UPDATE raw.stb_filings SET payload=%s WHERE url=%s", (json.dumps(payload), url))
         conn.commit()
+        self._refresh_view(conn)

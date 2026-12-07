@@ -7,6 +7,8 @@ Full plan and verified source table: `docs/PLAN.md`. Update phase status there a
 
 ## Ground rules
 - Official APIs / bulk downloads only. No scraping. Browser automation only where explicitly allowed.
+  One approved exception (non-commercial proof of concept): `stb_filings` reads file links from STB's
+  Rail Service Data page, fetches each file once, and pauses between requests. Do not widen it.
 - "Not affiliated" disclaimer stays on the site; never use railroad logos.
 - Risk scores carry careful wording and are explained on the Methods page. The maintainer must be able
   to explain every modeling choice: favor simple, defensible models and document why.
