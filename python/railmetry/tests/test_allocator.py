@@ -87,3 +87,23 @@ def test_calibration_and_usdot_hazard_score_are_clean():
         ["Crossbucks", "All other Gates"], np.array([2.0, 0.0]),
     )
     assert hz[0] > hz[1]
+
+
+def test_no_closure_ablation_and_eval_portfolio():
+    lat = np.array([41.000, 41.002])
+    lon = np.array([-87.000, -87.000])
+    nn_mi, nn_idx = allocator.nearest_neighbor_miles(lat, lon)
+    lam = np.array([0.5, 0.4])
+    wd = ["Crossbucks", "Crossbucks"]
+    near = ["No", "No"]
+    aadt = np.array([150.0, 150.0])
+
+    opts_noc, pairs_noc = allocator.build_options(lam, wd, near, aadt, nn_mi, nn_idx, allow_closure=False)
+    assert pairs_noc == []
+    assert all(c != "closure" for _, c, _, _ in opts_noc)
+
+    y_actual = np.array([3.0, 2.0])
+    cmfs = {"gates_passive": 0.22, "fls": 0.50}
+    chosen = {0: "gates_passive", 1: "fls"}
+    # 3*(1-0.22) + 2*(1-0.50) = 2.34 + 1.00 = 3.34
+    assert allocator.eval_portfolio(chosen, y_actual, cmfs) == pytest.approx(3.34)

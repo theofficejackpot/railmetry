@@ -36,6 +36,8 @@ def main(argv=None) -> None:
     sub.add_parser("build-sections", help="subdivision shapes and typical train counts")
     sub.add_parser("build-crossing-snapshots", help="build field-wise as-of crossing snapshots and churn audit")
     sub.add_parser("run-allocator", help="run crossing safety capital allocator (HiGHS MIP + EB + MC stability)")
+    rb = sub.add_parser("run-rolling-backtest", help="run 16-yr multi-origin and 10-yr allocator backtests")
+    rb.add_argument("--manifest", required=True, help="manifest.json written by r/railmetry/scripts/fit_rolling_origins.R")
     sub.add_parser("status", help="show last refresh per source")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -138,6 +140,23 @@ def main(argv=None) -> None:
             print(f"    Paired CMF gain NoClose vs Sec130: +{st['bt_noc_gain_pct_p50']}% (p05-p95: +{st['bt_noc_gain_pct_p05']}%..+{st['bt_noc_gain_pct_p95']}%)")
             print(f"    Paired crossing bootstrap 95% CI (MIP - Sec130): [{st['bt_boot_diff_mip_lo']}, {st['bt_boot_diff_mip_hi']}] | (NoClose - Sec130): [{st['bt_boot_diff_noc_lo']}, {st['bt_boot_diff_noc_hi']}]")
             print(f"  Selection stability (>=90% scenarios): {st['selected_ge90pct']}/{st['headline_crossings']} ({st['selected_ge90pct_share']}%, {st['budget_share_ge90pct']}% of budget)")
+        elif a.cmd == "run-rolling-backtest":
+            db.migrate(conn)
+            s = allocator.run_rolling_backtest(conn, a.manifest)
+            print(f"Persisted rolling_backtest_v1 run_id={s['run_id']}")
+            print("\n=== 16-Year 4-Origin Rolling Backtest ($100M each, 4-yr realized windows) ===")
+            for o in s["origins"]:
+                print(f"  {o['test_window']} (inc={o['inc_test']:5d}) | MIP={o['bt_mip']:5.1f} (+{o['gain_mip_pct']:4.1f}%, CI [{o['boot_mip_lo']:+5.1f},{o['boot_mip_hi']:+5.1f}]) "
+                      f"| NoClose={o['bt_noc']:5.1f} ({o['gain_noc_pct']:+5.1f}%, CI [{o['boot_noc_lo']:+5.1f},{o['boot_noc_hi']:+5.1f}]) "
+                      f"| Sec130={o['bt_sec130']:5.1f} | Exp={o['bt_exp']:5.1f} | later_closed={o['real_closed_later']} wd_chg={o['real_wd_changed_later']}")
+            p = s["pooled_16yr"]
+            print(f"  POOLED 16-YR (inc={p['total_test_collisions']:,}) | MIP={p['bt_mip']:.1f} (+{p['gain_mip_pct']:.1f}%, CMF p05-p95 +{p['cmf_gain_mip_pct_p05']}..+{p['cmf_gain_mip_pct_p95']}%, boot [{p['boot_diff_mip_lo']:+.1f},{p['boot_diff_mip_hi']:+.1f}]) "
+                  f"| NoClose={p['bt_noc']:.1f} ({p['gain_noc_pct']:+.1f}%, boot [{p['boot_diff_noc_lo']:+.1f},{p['boot_diff_noc_hi']:+.1f}]) | Sec130={p['bt_sec130']:.1f}")
+            l10 = s["long_10yr"]
+            print(f"\n=== 10-Year Long-Horizon Backtest (2015-12-31 -> 2016-2025, inc={l10['inc_test']:,}, $100M) ===")
+            print(f"  CUMULATIVE 10-YR | MIP={l10['cum_mip']:.1f} (+{l10['gain_mip_pct']:.1f}%, boot [{l10['boot_diff_mip_lo']:+.1f},{l10['boot_diff_mip_hi']:+.1f}]) "
+                  f"| NoClose={l10['cum_noc']:.1f} ({l10['gain_noc_pct']:+.1f}%, boot [{l10['boot_diff_noc_lo']:+.1f},{l10['boot_diff_noc_hi']:+.1f}]) "
+                  f"| Sec130={l10['cum_sec130']:.1f} | Exp={l10['cum_exp']:.1f} | real_closed={l10['real_closed_later']} wd_chg={l10['real_wd_changed_later']}")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")

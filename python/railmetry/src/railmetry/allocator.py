@@ -794,7 +794,7 @@ def run_allocator(
     }
 
     with conn.transaction():
-        conn.execute("DELETE FROM mart.model_run WHERE model_family = 'crossing_allocator'")
+        conn.execute("DELETE FROM mart.model_run WHERE model_family = 'crossing_allocator' AND variant = 'mckp_eb_v1'")
         rid = conn.execute(
             """
             INSERT INTO mart.model_run
@@ -807,3 +807,369 @@ def run_allocator(
     conn.commit()
     summary["run_id"] = int(rid)
     return summary
+
+
+def _subsequent_real_changes(
+    conn: psycopg.Connection,
+    crossing_ids: list[str],
+    alloc_date: str,
+    end_year: int,
+) -> dict[str, int]:
+    """Count how many selected crossings were subsequently closed or upgraded in real life during
+    (alloc_date, end_year-12-31] using FRA Form 71 revision history.
+    """
+    if not crossing_ids:
+        return {"total": 0, "closed_later": 0, "wd_changed_later": 0}
+    end_date = f"{end_year}-12-31"
+    row = conn.execute(
+        """
+        WITH sel AS (SELECT unnest(%s::text[]) AS crossing_id),
+        base AS (
+            SELECT s.crossing_id, sn.wd_code
+            FROM sel s
+            JOIN mart.crossing_snapshots sn
+              ON sn.crossing_id = s.crossing_id AND sn.as_of_date = %s::date
+        ),
+        later AS (
+            SELECT crossing_id, is_open, wd_code, reason_code
+            FROM clean.fra_crossing_history
+            WHERE revision_date > %s::date AND revision_date <= %s::date
+              AND crossing_id = ANY(%s::text[])
+            UNION ALL
+            SELECT crossing_id, is_open, wd_code, reason_code
+            FROM clean.fra_crossing_inventory
+            WHERE revision_date > %s::date AND revision_date <= %s::date
+              AND crossing_id = ANY(%s::text[])
+        )
+        SELECT
+            count(DISTINCT b.crossing_id)::int AS total,
+            count(DISTINCT b.crossing_id) FILTER (
+                WHERE l.is_open = FALSE OR l.reason_code = '16'
+            )::int AS closed_later,
+            count(DISTINCT b.crossing_id) FILTER (
+                WHERE l.wd_code IS NOT NULL AND b.wd_code IS NOT NULL AND l.wd_code <> b.wd_code
+            )::int AS wd_changed_later
+        FROM base b
+        LEFT JOIN later l USING (crossing_id)
+        """,
+        (crossing_ids, alloc_date, alloc_date, end_date, crossing_ids, alloc_date, end_date, crossing_ids),
+    ).fetchone()
+    return {"total": int(row[0]), "closed_later": int(row[1]), "wd_changed_later": int(row[2])}
+
+
+def run_rolling_backtest(
+    conn: psycopg.Connection,
+    manifest_path: str,
+    *,
+    budget_m: int = 100,
+    budgets_m: tuple[int, ...] = (25, 50, 100),
+    mc_draws: int = 200,
+    seed: int = 42,
+) -> dict:
+    """Run the 16-year 4-origin rolling backtest (2010-2025) and 10-year long-horizon backtest
+    (2016-2025) from pre-fitted per-origin NB/EB CSVs, persisting aggregate summaries into
+    mart.model_run (variant='rolling_backtest_v1').
+    """
+    import csv
+    from pathlib import Path
+
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    rng = np.random.default_rng(seed)
+    point_cmfs = {code: t.cmf for code, t in TREATMENTS.items()}
+    cmf_draws = [
+        {
+            code: (0.0 if t.cmf_lo == t.cmf_hi else float(rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
+            for code, t in TREATMENTS.items()
+        }
+        for _ in range(mc_draws)
+    ]
+
+    def _load_origin(csv_file: str):
+        cids, states, wds, nears = [], [], [], []
+        lats, lons, trains, aadts, y_tr, y_te, p_eb = [], [], [], [], [], [], []
+        with open(csv_file, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                cids.append(r["crossing_id"])
+                states.append(r["state"])
+                lats.append(float(r["latitude"]))
+                lons.append(float(r["longitude"]))
+                trains.append(np.nan if r["trains_per_day"] in ("", "NA") else float(r["trains_per_day"]))
+                aadts.append(np.nan if r["aadt"] in ("", "NA") else float(r["aadt"]))
+                wds.append(r["wd_code"])
+                nears.append(r["highway_near"] or None)
+                y_tr.append(float(r["y_train"]))
+                y_te.append(float(r["y_test"]))
+                p_eb.append(float(r["pred_eb"]))
+        return (
+            cids, states, np.array(lats), np.array(lons),
+            np.array(trains), np.array(aadts), wds, nears,
+            np.array(y_tr), np.array(y_te), np.array(p_eb),
+        )
+
+    rolling_names = ["origin_2009", "origin_2013", "origin_2017", "origin_2021"]
+    origins_out: list[dict] = []
+    # Crossing-clustered panel accumulators across all 4 non-overlapping 4-year windows
+    panel_diff_mip: dict[str, float] = {}
+    panel_diff_noc: dict[str, float] = {}
+    pooled_cmf_mip = np.zeros(mc_draws, dtype=float)
+    pooled_cmf_noc = np.zeros(mc_draws, dtype=float)
+    pooled_cmf_s130 = np.zeros(mc_draws, dtype=float)
+    pooled_cmf_exp = np.zeros(mc_draws, dtype=float)
+    pooled_totals = {
+        "inc_test": 0, "mip": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0,
+        "by_budget": {bm: {"mip": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0} for bm in budgets_m},
+    }
+
+    for nm in rolling_names:
+        info = manifest[nm]
+        cids, _, lat, lon, trains, aadt, wds, nears, y_tr, y_te, lam_eb = _load_origin(info["csv"])
+        n = len(cids)
+        nn_mi, nn_idx = nearest_neighbor_miles(lat, lon)
+        opts, orphan_pairs = build_options(lam_eb, wds, nears, aadt, nn_mi, nn_idx, allow_closure=True)
+        opts_noc, _ = build_options(lam_eb, wds, nears, aadt, nn_mi, nn_idx, allow_closure=False)
+        exp_score = np.maximum(np.nan_to_num(trains, nan=0.0), 0.0) * np.maximum(np.nan_to_num(aadt, nan=0.0), 0.0)
+        sec130_score = usdot_style_hazard_score(trains, aadt, wds, y_tr)
+
+        for bm in budgets_m:
+            bk = float(bm) * 1000.0
+            mip_ch, _, _ = solve_mckp_mip(opts, bk, orphan_pairs)
+            noc_ch, _, _ = solve_mckp_mip(opts_noc, bk, ())
+            s130_ch, _, _ = solve_rank_gates_baseline(sec130_score, opts, bk)
+            exp_ch, _, _ = solve_rank_gates_baseline(exp_score, opts, bk)
+
+            bt_mip  = eval_portfolio(mip_ch,  y_te, point_cmfs)
+            bt_noc  = eval_portfolio(noc_ch,  y_te, point_cmfs)
+            bt_s130 = eval_portfolio(s130_ch, y_te, point_cmfs)
+            bt_exp  = eval_portfolio(exp_ch,  y_te, point_cmfs)
+            pooled_totals["by_budget"][bm]["mip"]    += bt_mip
+            pooled_totals["by_budget"][bm]["noc"]    += bt_noc
+            pooled_totals["by_budget"][bm]["sec130"] += bt_s130
+            pooled_totals["by_budget"][bm]["exp"]    += bt_exp
+
+            if bm == budget_m:
+                v_mip  = np.array([y_te[i] * (1.0 - point_cmfs[mip_ch[i]]) if i in mip_ch else 0.0 for i in range(n)])
+                v_noc  = np.array([y_te[i] * (1.0 - point_cmfs[noc_ch[i]]) if i in noc_ch else 0.0 for i in range(n)])
+                v_s130 = np.array([y_te[i] * (1.0 - point_cmfs[s130_ch[i]]) if i in s130_ch else 0.0 for i in range(n)])
+                d_mip = v_mip - v_s130
+                d_noc = v_noc - v_s130
+                for i, cid in enumerate(cids):
+                    panel_diff_mip[cid] = panel_diff_mip.get(cid, 0.0) + float(d_mip[i])
+                    panel_diff_noc[cid] = panel_diff_noc.get(cid, 0.0) + float(d_noc[i])
+
+                boot_mip = np.empty(500)
+                boot_noc = np.empty(500)
+                for b in range(500):
+                    wb = rng.multinomial(n, np.full(n, 1.0 / n))
+                    boot_mip[b] = float(np.dot(wb, d_mip))
+                    boot_noc[b] = float(np.dot(wb, d_noc))
+
+                cmf_m = np.array([eval_portfolio(mip_ch,  y_te, d) for d in cmf_draws])
+                cmf_n = np.array([eval_portfolio(noc_ch,  y_te, d) for d in cmf_draws])
+                cmf_s = np.array([eval_portfolio(s130_ch, y_te, d) for d in cmf_draws])
+                cmf_e = np.array([eval_portfolio(exp_ch,  y_te, d) for d in cmf_draws])
+                pooled_cmf_mip  += cmf_m
+                pooled_cmf_noc  += cmf_n
+                pooled_cmf_s130 += cmf_s
+                pooled_cmf_exp  += cmf_e
+
+                pooled_totals["inc_test"] += int(info["inc_test"])
+                pooled_totals["mip"]      += bt_mip
+                pooled_totals["noc"]      += bt_noc
+                pooled_totals["sec130"]   += bt_s130
+                pooled_totals["exp"]      += bt_exp
+
+                real_chg = _subsequent_real_changes(conn, [cids[i] for i in mip_ch], info["alloc_snap"], int(info["te_e"]))
+                real_s130 = _subsequent_real_changes(conn, [cids[i] for i in s130_ch], info["alloc_snap"], int(info["te_e"]))
+                n_closures = sum(1 for c in mip_ch.values() if c == "closure")
+                origins_out.append({
+                    "name": nm,
+                    "regime": info["regime"],
+                    "alloc_snap": info["alloc_snap"],
+                    "test_window": f"{info['te_s']}-{info['te_e']}",
+                    "n_crossings": n,
+                    "inc_test": int(info["inc_test"]),
+                    "cal_ratio": info["cal_ratio"],
+                    "mip_crossings": len(mip_ch),
+                    "mip_closures": n_closures,
+                    "sec130_crossings": len(s130_ch),
+                    "bt_mip": round(bt_mip, 1),
+                    "bt_noc": round(bt_noc, 1),
+                    "bt_sec130": round(bt_s130, 1),
+                    "bt_exp": round(bt_exp, 1),
+                    "gain_mip_pct": round(100.0 * (bt_mip / max(bt_s130, 1e-9) - 1.0), 1),
+                    "gain_noc_pct": round(100.0 * (bt_noc / max(bt_s130, 1e-9) - 1.0), 1),
+                    "boot_mip_lo": round(float(np.percentile(boot_mip, 2.5)), 1),
+                    "boot_mip_hi": round(float(np.percentile(boot_mip, 97.5)), 1),
+                    "boot_noc_lo": round(float(np.percentile(boot_noc, 2.5)), 1),
+                    "boot_noc_hi": round(float(np.percentile(boot_noc, 97.5)), 1),
+                    "real_closed_later": real_chg["closed_later"],
+                    "real_wd_changed_later": real_chg["wd_changed_later"],
+                    "sec130_real_closed_later": real_s130["closed_later"],
+                    "sec130_real_wd_changed_later": real_s130["wd_changed_later"],
+                })
+
+    # Crossing-clustered bootstrap over unique crossings across all 4 origins (guards against within-crossing correlation)
+    all_cids = list(panel_diff_mip.keys())
+    n_panel = len(all_cids)
+    arr_panel_mip = np.array([panel_diff_mip[c] for c in all_cids], dtype=float)
+    arr_panel_noc = np.array([panel_diff_noc[c] for c in all_cids], dtype=float)
+    pooled_boot_mip = np.empty(500)
+    pooled_boot_noc = np.empty(500)
+    for b in range(500):
+        wb = rng.multinomial(n_panel, np.full(n_panel, 1.0 / n_panel))
+        pooled_boot_mip[b] = float(np.dot(wb, arr_panel_mip))
+        pooled_boot_noc[b] = float(np.dot(wb, arr_panel_noc))
+
+    pooled_pct_mip = 100.0 * (pooled_cmf_mip / np.maximum(pooled_cmf_s130, 1e-9) - 1.0)
+    pooled_pct_noc = 100.0 * (pooled_cmf_noc / np.maximum(pooled_cmf_s130, 1e-9) - 1.0)
+    pooled_summary = {
+        "budget_m": budget_m,
+        "years": "2010-2025 (4 non-overlapping 4-year windows)",
+        "unique_crossings_panel": n_panel,
+        "total_test_collisions": pooled_totals["inc_test"],
+        "bt_mip": round(pooled_totals["mip"], 1),
+        "bt_noc": round(pooled_totals["noc"], 1),
+        "bt_sec130": round(pooled_totals["sec130"], 1),
+        "bt_exp": round(pooled_totals["exp"], 1),
+        "gain_mip_pct": round(100.0 * (pooled_totals["mip"] / max(pooled_totals["sec130"], 1e-9) - 1.0), 1),
+        "gain_noc_pct": round(100.0 * (pooled_totals["noc"] / max(pooled_totals["sec130"], 1e-9) - 1.0), 1),
+        "cmf_gain_mip_pct_p05": round(float(np.percentile(pooled_pct_mip, 5)), 1),
+        "cmf_gain_mip_pct_p95": round(float(np.percentile(pooled_pct_mip, 95)), 1),
+        "cmf_gain_noc_pct_p05": round(float(np.percentile(pooled_pct_noc, 5)), 1),
+        "cmf_gain_noc_pct_p95": round(float(np.percentile(pooled_pct_noc, 95)), 1),
+        "boot_diff_mip_lo": round(float(np.percentile(pooled_boot_mip, 2.5)), 1),
+        "boot_diff_mip_hi": round(float(np.percentile(pooled_boot_mip, 97.5)), 1),
+        "boot_diff_noc_lo": round(float(np.percentile(pooled_boot_noc, 2.5)), 1),
+        "boot_diff_noc_hi": round(float(np.percentile(pooled_boot_noc, 97.5)), 1),
+        "by_budget": [
+            {
+                "budget_m": bm,
+                "bt_mip": round(v["mip"], 1),
+                "bt_noc": round(v["noc"], 1),
+                "bt_sec130": round(v["sec130"], 1),
+                "bt_exp": round(v["exp"], 1),
+                "gain_mip_pct": round(100.0 * (v["mip"] / max(v["sec130"], 1e-9) - 1.0), 1),
+                "gain_noc_pct": round(100.0 * (v["noc"] / max(v["sec130"], 1e-9) - 1.0), 1),
+            }
+            for bm, v in pooled_totals["by_budget"].items()
+        ],
+    }
+
+    # 10-year long-horizon backtest: allocate ONCE on 2015-12-31, track realized 2016-2025 year-by-year
+    info10 = manifest["long10_2015"]
+    cids10, _, lat10, lon10, tr10, aadt10, wd10, near10, ytr10, yte10, eb10 = _load_origin(info10["csv"])
+    n10 = len(cids10)
+    nn10_mi, nn10_idx = nearest_neighbor_miles(lat10, lon10)
+    opts10, op10 = build_options(eb10, wd10, near10, aadt10, nn10_mi, nn10_idx, allow_closure=True)
+    opts10_noc, _ = build_options(eb10, wd10, near10, aadt10, nn10_mi, nn10_idx, allow_closure=False)
+    exp10 = np.maximum(np.nan_to_num(tr10, nan=0.0), 0.0) * np.maximum(np.nan_to_num(aadt10, nan=0.0), 0.0)
+    sec10 = usdot_style_hazard_score(tr10, aadt10, wd10, ytr10)
+    bk = float(budget_m) * 1000.0
+    mip10_ch, _, _ = solve_mckp_mip(opts10, bk, op10)
+    noc10_ch, _, _ = solve_mckp_mip(opts10_noc, bk, ())
+    s130_10_ch, _, _ = solve_rank_gates_baseline(sec10, opts10, bk)
+    exp10_ch, _, _ = solve_rank_gates_baseline(exp10, opts10, bk)
+
+    # Fetch yearly actual collisions 2016-2025 per crossing
+    cid_to_idx = {c: i for i, c in enumerate(cids10)}
+    yr_counts = {yr: np.zeros(n10, dtype=float) for yr in range(2016, 2026)}
+    for cid, yr, cnt in conn.execute(
+        """
+        SELECT crossing_id, extract(year FROM incident_date)::int AS yr, count(*)::int
+        FROM clean.fra_crossing_incidents
+        WHERE crossing_id IS NOT NULL AND extract(year FROM incident_date)::int BETWEEN 2016 AND 2025
+        GROUP BY 1, 2
+        """
+    ):
+        idx = cid_to_idx.get(cid)
+        if idx is not None:
+            yr_counts[yr][idx] = float(cnt)
+
+    yearly10 = []
+    cum = {"mip": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0}
+    for yr in range(2016, 2026):
+        yv = yr_counts[yr]
+        am = eval_portfolio(mip10_ch, yv, point_cmfs)
+        an = eval_portfolio(noc10_ch, yv, point_cmfs)
+        as_ = eval_portfolio(s130_10_ch, yv, point_cmfs)
+        ae = eval_portfolio(exp10_ch, yv, point_cmfs)
+        cum["mip"] += am; cum["noc"] += an; cum["sec130"] += as_; cum["exp"] += ae
+        yearly10.append({
+            "year": yr, "horizon_yr": yr - 2015,
+            "annual_mip": round(am, 1), "annual_noc": round(an, 1),
+            "annual_sec130": round(as_, 1), "annual_exp": round(ae, 1),
+            "cum_mip": round(cum["mip"], 1), "cum_noc": round(cum["noc"], 1),
+            "cum_sec130": round(cum["sec130"], 1), "cum_exp": round(cum["exp"], 1),
+            "cum_gain_mip_pct": round(100.0 * (cum["mip"] / max(cum["sec130"], 1e-9) - 1.0), 1),
+            "cum_gain_noc_pct": round(100.0 * (cum["noc"] / max(cum["sec130"], 1e-9) - 1.0), 1),
+        })
+
+    v10_m = np.array([yte10[i] * (1.0 - point_cmfs[mip10_ch[i]]) if i in mip10_ch else 0.0 for i in range(n10)])
+    v10_n = np.array([yte10[i] * (1.0 - point_cmfs[noc10_ch[i]]) if i in noc10_ch else 0.0 for i in range(n10)])
+    v10_s = np.array([yte10[i] * (1.0 - point_cmfs[s130_10_ch[i]]) if i in s130_10_ch else 0.0 for i in range(n10)])
+    b10_m, b10_n = [], []
+    for _ in range(500):
+        wb = rng.multinomial(n10, np.full(n10, 1.0 / n10))
+        b10_m.append(float(np.dot(wb, v10_m - v10_s)))
+        b10_n.append(float(np.dot(wb, v10_n - v10_s)))
+    cmf10_m = np.array([eval_portfolio(mip10_ch, yte10, d) for d in cmf_draws])
+    cmf10_n = np.array([eval_portfolio(noc10_ch, yte10, d) for d in cmf_draws])
+    cmf10_s = np.array([eval_portfolio(s130_10_ch, yte10, d) for d in cmf_draws])
+    cmf10_pct_m = 100.0 * (cmf10_m / np.maximum(cmf10_s, 1e-9) - 1.0)
+    cmf10_pct_n = 100.0 * (cmf10_n / np.maximum(cmf10_s, 1e-9) - 1.0)
+    real10 = _subsequent_real_changes(conn, [cids10[i] for i in mip10_ch], "2015-12-31", 2025)
+    real10_s130 = _subsequent_real_changes(conn, [cids10[i] for i in s130_10_ch], "2015-12-31", 2025)
+
+    long10_summary = {
+        "alloc_snap": "2015-12-31",
+        "test_window": "2016-2025",
+        "budget_m": budget_m,
+        "n_crossings": n10,
+        "inc_test": int(info10["inc_test"]),
+        "mip_crossings": len(mip10_ch),
+        "mip_closures": sum(1 for c in mip10_ch.values() if c == "closure"),
+        "sec130_crossings": len(s130_10_ch),
+        "cum_mip": round(cum["mip"], 1),
+        "cum_noc": round(cum["noc"], 1),
+        "cum_sec130": round(cum["sec130"], 1),
+        "cum_exp": round(cum["exp"], 1),
+        "gain_mip_pct": round(100.0 * (cum["mip"] / max(cum["sec130"], 1e-9) - 1.0), 1),
+        "gain_noc_pct": round(100.0 * (cum["noc"] / max(cum["sec130"], 1e-9) - 1.0), 1),
+        "cmf_gain_mip_pct_p05": round(float(np.percentile(cmf10_pct_m, 5)), 1),
+        "cmf_gain_mip_pct_p95": round(float(np.percentile(cmf10_pct_m, 95)), 1),
+        "cmf_gain_noc_pct_p05": round(float(np.percentile(cmf10_pct_n, 5)), 1),
+        "cmf_gain_noc_pct_p95": round(float(np.percentile(cmf10_pct_n, 95)), 1),
+        "boot_diff_mip_lo": round(float(np.percentile(b10_m, 2.5)), 1),
+        "boot_diff_mip_hi": round(float(np.percentile(b10_m, 97.5)), 1),
+        "boot_diff_noc_lo": round(float(np.percentile(b10_n, 2.5)), 1),
+        "boot_diff_noc_hi": round(float(np.percentile(b10_n, 97.5)), 1),
+        "real_closed_later": real10["closed_later"],
+        "real_wd_changed_later": real10["wd_changed_later"],
+        "sec130_real_closed_later": real10_s130["closed_later"],
+        "sec130_real_wd_changed_later": real10_s130["wd_changed_later"],
+        "yearly": yearly10,
+    }
+
+    data_as_of = conn.execute("SELECT max(revision_date)::date FROM clean.fra_crossing_inventory").fetchone()[0]
+    payload = {
+        "data_as_of": str(data_as_of),
+        "origins": origins_out,
+        "pooled_16yr": pooled_summary,
+        "long_10yr": long10_summary,
+    }
+    params = {"budget_m": budget_m, "budgets_m": list(budgets_m), "mc_draws": mc_draws, "origins": rolling_names}
+    with conn.transaction():
+        conn.execute("DELETE FROM mart.model_run WHERE model_family = 'crossing_allocator' AND variant = 'rolling_backtest_v1'")
+        rid = conn.execute(
+            """
+            INSERT INTO mart.model_run
+              (model_family, variant, data_as_of, train_start, train_end, test_start, test_end, params, metrics)
+            VALUES ('crossing_allocator', 'rolling_backtest_v1', %s::date, 2003, 2021, 2010, 2025, %s::jsonb, %s::jsonb)
+            RETURNING run_id
+            """,
+            (data_as_of, json.dumps(params), json.dumps(payload)),
+        ).fetchone()[0]
+    conn.commit()
+    payload["run_id"] = int(rid)
+    return payload
+

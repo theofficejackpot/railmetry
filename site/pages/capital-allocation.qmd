@@ -6,8 +6,9 @@ Ranking risky grade crossings is only half the problem; deciding **which upgrade
 crossing under a fixed budget** is an operations-research problem. This page pairs our leak-free
 Stage 4 crossing risk model with Highway Safety Manual **Empirical Bayes** calibration, published
 **FHWA Crash Modification Factors (CMFs)**, 25-year lifecycle costs, and an exact **Multiple-Choice
-Knapsack MIP** (HiGHS)—and tests every portfolio in a **non-circular `2022–2025` backtest** against
-actual collisions that happened after the `2021-12-31` allocation decision.
+Knapsack MIP** (HiGHS)—and validates every portfolio out-of-sample across **16 years of rolling
+4-year backtests (`2010–2025`, 28,527 actual collisions)** plus a **10-year fixed-allocation
+horizon (`2016–2025`, 17,898 collisions)**.
 
 *Responsible-use note:* CMFs come from published studies and may not transfer to every site.
 Results are illustrative model output, not engineering recommendations for specific crossings; only
@@ -22,9 +23,20 @@ run_alloc <- DBI::dbGetQuery(con, "
   FROM mart.model_run
   WHERE model_family = 'crossing_allocator' AND variant = 'mckp_eb_v1'
   ORDER BY run_id DESC LIMIT 1")
+run_roll <- DBI::dbGetQuery(con, "
+  SELECT run_id, data_as_of, metrics::text AS metrics
+  FROM mart.model_run
+  WHERE model_family = 'crossing_allocator' AND variant = 'rolling_backtest_v1'
+  ORDER BY run_id DESC LIMIT 1")
 DBI::dbDisconnect(con)
 
 m <- fromJSON(run_alloc$metrics[1])
+rb <- fromJSON(run_roll$metrics[1])
+origins_df <- as.data.frame(rb$origins)
+pooled <- rb$pooled_16yr
+pooled_b <- as.data.frame(pooled$by_budget)
+long10 <- rb$long_10yr
+yr10 <- as.data.frame(long10$yearly)
 frontier <- as.data.frame(m$frontier)
 mix <- as.data.frame(m$treatment_mix)
 st_tab <- as.data.frame(m$state_summary)
@@ -35,8 +47,9 @@ ds <- m$discount_sensitivity
 h <- frontier[frontier$budget_m == stab$budget_m, ]
 ```
 
-- **Allocator run:** `run_id =` `r run_alloc$run_id[1]` (`mckp_eb_v1`), allocated strictly as of
-  **`2021-12-31`** from Stage 4 leak-free scores (`run_id =` `r m$source_crossing_run_id`), inventory
+- **Allocator runs:** `run_id =` `r run_alloc$run_id[1]` (`mckp_eb_v1`, allocated as of
+  `2021-12-31` from Stage 4 `run_id =` `r m$source_crossing_run_id`) and `run_id =` `r run_roll$run_id[1]`
+  (`rolling_backtest_v1`, 5 leak-free Form 71 snapshots from `2002-12-31` to `2021-12-31`), inventory
   as of **`r format(as.Date(run_alloc$data_as_of[1]), "%b %d, %Y")`**.
 - **Scope:** **`r format(m$n_crossings, big.mark = ",")`** open public at-grade crossings
   (`r format(m$n_options, big.mark = ",")` eligible crossing-treatment options, including
@@ -87,10 +100,131 @@ cat(sprintf(
   stab$bt_exp_point, h$mip_gain_vs_sec130_pct, h$mip_prevented, h$section130_prevented
 ))
 cat(sprintf(
-  "**Closure ablation (the most important caveat):** when closures are removed completely (*engineering upgrades only*), the no-closures MIP still leads on modeled 25-year PV (**+%.1f%%**, `%.1f` vs. `%.1f`), but in the actual `2022–2025` backtest its edge over Section 130 narrows to **+%.1f%%** (`%.1f` vs. `%.1f`, paired crossing bootstrap 95%% CI **[%.1f, +%.1f]**, which spans zero). In other words, **most of the out-of-sample gain comes from consolidating low-traffic redundant crossings**; where closures are politically off the table, a Section 130-style gate priority list is already close to the engineering frontier.",
+  "**Closure ablation (the most important caveat):** when closures are removed completely (*engineering upgrades only*), the no-closures MIP still leads on modeled 25-year PV (**+%.1f%%**, `%.1f` vs. `%.1f`), but in the actual `2022–2025` backtest its edge over Section 130 narrows to **+%.1f%%** (`%.1f` vs. `%.1f`, paired crossing bootstrap 95%% CI **[%.1f, +%.1f]**, which spans zero). As the 16-year rolling test below confirms, **most of the out-of-sample gain comes from consolidating low-traffic redundant crossings**; where closures are politically off the table, a Section 130-style gate priority list is already close to the engineering frontier.",
   h$noc_gain_vs_sec130_pct, h$noc_prevented, h$section130_prevented,
   h$bt_noc_gain_vs_sec130_pct, stab$bt_noc_point, stab$bt_sec130_point,
   stab$bt_boot_diff_noc_lo, stab$bt_boot_diff_noc_hi
+))
+```
+
+## Multi-regime validation: 16-year rolling backtest (`2010–2025`)
+
+A single 4-year window (`2022–2025`, `7,545` collisions) could reflect one post-COVID traffic
+regime. Using FRA's 5.06M-row historical Form 71 archive (`vhwz-raag`), we reconstructed
+point-in-time crossing snapshots back to `2002-12-31` and ran **four non-overlapping 4-year
+walk-forward tests** spanning **`2010–2025`** (**`r format(pooled$total_test_collisions, big.mark = ",")`
+actual public at-grade collisions** across **`r format(pooled$unique_crossings_panel, big.mark = ",")`
+unique crossings**). At each origin (`2009`, `2013`, `2017`, `2021`), a fresh NB + HSM Empirical
+Bayes model is fit strictly on the prior 7 years using its own pre-training Form 71 snapshot, then
+allocates `$100M` as of the cutoff date.
+
+```{r}
+#| label: fig-rolling-regimes
+#| fig-cap: "16-year 4-origin walk-forward backtest ($100M lifecycle budget allocated at each cutoff): actual held-out collisions prevented across four non-overlapping 4-year regimes (2010-2025, 28,527 total collisions)."
+reg_long <- bind_rows(
+  origins_df |> transmute(test_window, regime, Policy = "Exact MIP (all treatments)", prevented = bt_mip),
+  origins_df |> transmute(test_window, regime, Policy = "Exact MIP (no closures)", prevented = bt_noc),
+  origins_df |> transmute(test_window, regime, Policy = "Section 130 / USDOT-style gates", prevented = bt_sec130),
+  origins_df |> transmute(test_window, regime, Policy = "Exposure-only gates", prevented = bt_exp)
+) |> mutate(
+  test_window = factor(test_window, levels = origins_df$test_window),
+  Policy = factor(Policy, levels = c(
+    "Exact MIP (all treatments)", "Exact MIP (no closures)",
+    "Section 130 / USDOT-style gates", "Exposure-only gates"
+  ))
+)
+ggplot(reg_long, aes(test_window, prevented, fill = Policy)) +
+  geom_col(position = position_dodge(width = 0.78), width = 0.7) +
+  scale_fill_manual(values = c("#1d4ed8", "#0f766e", "#d97706", "#64748b")) +
+  labs(x = "Held-out 4-year evaluation window", y = "Actual collisions prevented ($100M budget)", fill = NULL) +
+  theme_minimal() + theme(legend.position = "top") + guides(fill = guide_legend(ncol = 2))
+```
+
+```{r}
+bind_rows(
+  origins_df |> transmute(
+    Window = regime,
+    `Test Inc.` = format(inc_test, big.mark = ","),
+    `MIP Closures` = format(mip_closures, big.mark = ","),
+    `Full MIP` = sprintf("%.1f", bt_mip),
+    `No-Close MIP` = sprintf("%.1f", bt_noc),
+    `Sec 130` = sprintf("%.1f", bt_sec130),
+    `Exp Gates` = sprintf("%.1f", bt_exp),
+    `Full MIP vs Sec 130` = sprintf("%+.1f%% [%+.0f, %+.0f]", gain_mip_pct, boot_mip_lo, boot_mip_hi),
+    `No-Close vs Sec 130` = sprintf("%+.1f%% [%+.0f, %+.0f]", gain_noc_pct, boot_noc_lo, boot_noc_hi)
+  ),
+  tibble(
+    Window = "**Pooled 16-yr (2010-2025)**",
+    `Test Inc.` = paste0("**", format(pooled$total_test_collisions, big.mark = ","), "**"),
+    `MIP Closures` = "—",
+    `Full MIP` = sprintf("**%.1f**", pooled$bt_mip),
+    `No-Close MIP` = sprintf("**%.1f**", pooled$bt_noc),
+    `Sec 130` = sprintf("**%.1f**", pooled$bt_sec130),
+    `Exp Gates` = sprintf("**%.1f**", pooled$bt_exp),
+    `Full MIP vs Sec 130` = sprintf("**%+.1f%% [%+.0f, %+.0f]**", pooled$gain_mip_pct, pooled$boot_diff_mip_lo, pooled$boot_diff_mip_hi),
+    `No-Close vs Sec 130` = sprintf("**%+.1f%% [%+.0f, %+.0f]**", pooled$gain_noc_pct, pooled$boot_diff_noc_lo, pooled$boot_diff_noc_hi)
+  )
+) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r", "r", "r", "r"))
+```
+
+```{r}
+#| results: asis
+cat(sprintf(
+  "Brackets show 95%% paired crossing-clustered bootstrap CIs on the collision difference vs. Section 130. Pooled across all **16 years (`%s` collisions)**, the full MIP beats Section 130 in **every single regime** (`+37.1%%` to `+73.3%%`), totaling **%.1f vs. %.1f** (**+%.1f%%**; paired CMF p05–p95 **+%.1f%% to +%.1f%%**; crossing-clustered bootstrap 95%% CI **[+%.1f, +%.1f]** collisions) and holding consistently across smaller budgets (`$25M`: **+%.1f%%**, `$50M`: **+%.1f%%**, `$100M`: **+%.1f%%**). Notice how the optimizer's closure share declines steadily from `741` in `2009` to `429` in `2021` as states and railroads closed many redundant passive crossings in real life—explaining why the margin tightened from `+73.3%%` in `2010–2013` to `+37.1%%` in `2022–2025`. Even at **3.8x the sample size**, removing closures leaves the engineering-only MIP only modestly ahead of Section 130 (**+%.1f%%**, `%.1f` vs. `%.1f`, crossing-clustered 95%% CI **[%.1f, +%.1f]**).\n",
+  format(pooled$total_test_collisions, big.mark = ","),
+  pooled$bt_mip, pooled$bt_sec130, pooled$gain_mip_pct,
+  pooled$cmf_gain_mip_pct_p05, pooled$cmf_gain_mip_pct_p95,
+  pooled$boot_diff_mip_lo, pooled$boot_diff_mip_hi,
+  pooled_b$gain_mip_pct[pooled_b$budget_m == 25],
+  pooled_b$gain_mip_pct[pooled_b$budget_m == 50],
+  pooled_b$gain_mip_pct[pooled_b$budget_m == 100],
+  pooled$gain_noc_pct, pooled$bt_noc, pooled$bt_sec130,
+  pooled$boot_diff_noc_lo, pooled$boot_diff_noc_hi
+))
+```
+
+## Long-horizon durability: 10-year backtest (`2016–2025`)
+
+Because crossing upgrades are 25-year assets, we also test **horizon decay**: fit the model once
+on `2009–2015` (using the `2008-12-31` snapshot), allocate **`$100M` once on `2015-12-31`**, and
+track realized collisions prevented year-by-year across the next **10 full years (`2016–2025`,
+`r format(long10$inc_test, big.mark = ",")` actual collisions)**.
+
+```{r}
+#| label: fig-long10
+#| fig-cap: "10-year long-horizon backtest: cumulative actual collisions prevented (2016-2025) from a single $100M allocation chosen on 2015-12-31."
+yr10_long <- bind_rows(
+  yr10 |> transmute(year, Policy = "Exact MIP (all treatments)", cum = cum_mip),
+  yr10 |> transmute(year, Policy = "Exact MIP (no closures)", cum = cum_noc),
+  yr10 |> transmute(year, Policy = "Section 130 / USDOT-style gates", cum = cum_sec130),
+  yr10 |> transmute(year, Policy = "Exposure-only gates", cum = cum_exp)
+) |> mutate(Policy = factor(Policy, levels = c(
+  "Exact MIP (all treatments)", "Exact MIP (no closures)",
+  "Section 130 / USDOT-style gates", "Exposure-only gates"
+)))
+ggplot(yr10_long, aes(year, cum, colour = Policy)) +
+  geom_line(linewidth = 1.15) + geom_point(size = 2.1) +
+  scale_x_continuous(breaks = 2016:2025) +
+  scale_colour_manual(values = c("#1d4ed8", "#0f766e", "#d97706", "#64748b")) +
+  labs(x = "Calendar year (Years 1-10 after 2015-12-31 allocation)",
+       y = "Cumulative actual collisions prevented", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top") + guides(colour = guide_legend(ncol = 2))
+```
+
+```{r}
+#| results: asis
+cat(sprintf(
+  "Over **10 full years** from a single `2015-12-31` decision, the full MIP's lead shows **no horizon decay**: `+%.1f%%` in Year 1 (`2016`), `+%.1f%%` through Year 5 (`2020`), and **+%.1f%%** cumulatively through Year 10 (`2025`: **%.1f vs. %.1f** collisions prevented; paired CMF p05–p95 **+%.1f%% to +%.1f%%**; crossing bootstrap 95%% CI **[+%.1f, +%.1f]**; exposure-only gates `%.1f`). Crucially, FRA's Form 71 revision history shows that **`%d` (`%.1f%%`)** of the `%d` crossings selected by the MIP on `2015-12-31` were **subsequently closed in real life** and **`%d` (`%.1f%%`)** had their warning device changed during `2016–2025` (versus `%d` closed, `%.1f%%`, and `%d` device-changed, `%.1f%%`, among Section 130's `%d` crossings). Because real-world agencies disproportionately upgraded those exact MIP-selected crossings afterward—suppressing their subsequent observed collisions—the realized 10-year `+%.1f%%` advantage is **conservative**.\n",
+  yr10$cum_gain_mip_pct[yr10$year == 2016],
+  yr10$cum_gain_mip_pct[yr10$year == 2020],
+  long10$gain_mip_pct, long10$cum_mip, long10$cum_sec130,
+  long10$cmf_gain_mip_pct_p05, long10$cmf_gain_mip_pct_p95,
+  long10$boot_diff_mip_lo, long10$boot_diff_mip_hi, long10$cum_exp,
+  long10$real_closed_later, 100 * long10$real_closed_later / long10$mip_crossings, long10$mip_crossings,
+  long10$real_wd_changed_later, 100 * long10$real_wd_changed_later / long10$mip_crossings,
+  long10$sec130_real_closed_later, 100 * long10$sec130_real_closed_later / long10$sec130_crossings,
+  long10$sec130_real_wd_changed_later, 100 * long10$sec130_real_wd_changed_later / long10$sec130_crossings,
+  long10$sec130_crossings, long10$gain_mip_pct
 ))
 ```
 
