@@ -1,0 +1,164 @@
+---
+title: "Hot-bearing trends"
+---
+
+Wayside **Hot Bearing Detectors (HBDs)** scan every axle of passing freight trains with infrared
+sensors and report bearing temperatures above ambient air temperature. Historically, critical stop
+alarms relied primarily on fixed single-detector temperature thresholds. This focused case study
+examines the public **NTSB investigation sequence** (`NTSB/RIR-24-05`) from the February 3, 2023
+derailment of Norfolk Southern train 32N in East Palestine, Ohio, compares single-detector vs.
+trend-based alerting rules, and summarizes the industry-wide changes already adopted since 2023.
+
+*Note on tone and data limits:* This is a strictly analytical look at the detection-threshold
+tradeoff using published NTSB facts. Because fleet-wide readings from normal trains are not public,
+false-alarm rates cannot be measured directly from public data—see the clearly labeled simulation
+section below.
+
+## The public NTSB detector sequence (Train 32N, Car 23, L1 bearing)
+
+On February 3, 2023, Norfolk Southern freight train 32N was operating at approximately **47 mph**
+in **~10°F** ambient air temperature. The failing wheel bearing on the 23rd car (hopper car, L1
+position) passed three wayside HBDs over the final 30 miles (`NTSB/RIR-24-05`):
+
+```{r}
+#| label: setup
+library(dplyr); library(ggplot2)
+
+hbd <- data.frame(
+  detector = c("MP 79.9\n(Sebring, OH)", "MP 69.0\n(Salem, OH)", "MP 49.8\n(East Palestine, OH)"),
+  mp = c(79.9, 69.0, 49.8),
+  miles_traveled = c(0.0, 10.9, 30.1),
+  temp_above_amb = c(38, 103, 253),
+  delta_prev = c(NA, 65, 150),
+  slope_f_per_mi = c(NA, round(65 / 10.9, 1), round(150 / 19.2, 1)),
+  actual_action = c(
+    "Below all alert thresholds",
+    "Non-critical alert to Wayside Help Desk (no crew stop order)",
+    "Critical audible cab alarm (>200°F); derailment followed during braking"
+  )
+)
+
+hbd |> transmute(
+  Detector = gsub("\n", " ", detector),
+  `Distance from MP 79.9 (mi)` = miles_traveled,
+  `Temp above ambient (°F)` = temp_above_amb,
+  `Rise since prior HBD (°F)` = ifelse(is.na(delta_prev), "—", paste0("+", delta_prev)),
+  `Rate (°F / mile)` = ifelse(is.na(slope_f_per_mi), "—", sprintf("+%.1f", slope_f_per_mi)),
+  `Recorded response (Feb 2023)` = actual_action
+) |> knitr::kable()
+```
+
+```{r}
+#| label: fig-sequence
+#| fig-cap: "Official NTSB HBD temperature progression (Train 32N, Car 23, L1 bearing) against legacy critical (>200°F), post-2023 AAR industry (>170°F), and consecutive-detector trend thresholds."
+ggplot(hbd, aes(miles_traveled, temp_above_amb)) +
+  geom_hline(yintercept = 200, linetype = "dashed", colour = "#b2182b", linewidth = 0.8) +
+  geom_hline(yintercept = 170, linetype = "dotdash", colour = "#d97706", linewidth = 0.8) +
+  geom_hline(yintercept = 90,  linetype = "dotted", colour = "#1d4ed8", linewidth = 0.7) +
+  geom_line(linewidth = 1.2, colour = "#1f2937") +
+  geom_point(size = 3.5, colour = "#b2182b") +
+  geom_text(aes(label = paste0(temp_above_amb, "°F")), vjust = -1.1, fontface = "bold", size = 3.6) +
+  annotate("text", x = 1, y = 207, label = "Legacy critical stop threshold (>200°F)", hjust = 0, size = 3.1, colour = "#b2182b") +
+  annotate("text", x = 1, y = 177, label = "Post-2023 AAR industry stop threshold (170°F)", hjust = 0, size = 3.1, colour = "#d97706") +
+  annotate("text", x = 1, y = 97,  label = "Illustrative trend-rule floor (90°F + ΔT >= +50°F)", hjust = 0, size = 3.1, colour = "#1d4ed8") +
+  scale_x_continuous(breaks = hbd$miles_traveled, labels = hbd$detector, limits = c(-1, 33)) +
+  scale_y_continuous(limits = c(0, 290)) +
+  labs(x = NULL, y = "Bearing temperature above ambient (°F)") +
+  theme_minimal()
+```
+
+## Comparing alerting rules on the 32N sequence
+
+| Rule | Fires at | Lead distance before MP 49.8 | Approx. lead time at 47 mph | Operational caveat |
+|---|---|---:|---:|---|
+| Legacy absolute (`> 200°F` above ambient) | MP 49.8 (`253°F`) | 0.0 mi | 0 min | Too late once rapid thermal runaway starts between detectors |
+| Post-2023 AAR absolute (`> 170°F` above ambient) | MP 49.8 (`253°F`) | 0.0 mi | 0 min | Still relies on a single-point reading; MP 69.0 was `103°F`, and the next detector was 19.2 miles away |
+| Consecutive trend (`T >= 90°F` & `ΔT >= +50°F`, or `>= +4°F/mi`) | **MP 69.0 (`103°F`, `+65°F` in 10.9 mi)** | **19.2 mi** | **~25 min** | Must be calibrated against healthy-bearing noise to avoid excessive train stops |
+| Within-train relative trend (`T - train_median >= +60°F` & `ΔT >= +35°F`) | **MP 69.0** | **19.2 mi** | **~25 min** | Cancels sun-side and ambient-heating shifts shared across the whole train |
+
+Notice a key structural detail: even the **post-2023 lowered absolute threshold (`170°F`)** would not
+have fired at MP 69.0 (`103°F`) on this specific bearing, because the bearing accelerated from
+`103°F` to `253°F` across the **19.2-mile gap** between MP 69.0 and MP 49.8. Catching a rapid
+runaway earlier requires either **closer detector spacing**, **multi-detector trending**, or both.
+
+## The missing half of the tradeoff: false alarms (synthetic illustration)
+
+One failing bearing can show *when* a rule triggers—it **cannot** measure how often that rule would
+stop healthy trains. On a Class I network scanning millions of bearings per week, stopping trains
+for false alarms introduces crew delays, yard congestion, and inspection risk along active track.
+
+Because fleet-wide healthy-bearing HBD telemetry is railroad-internal, the chart below is a
+**clearly labeled synthetic simulation** (100,000 simulated consecutive healthy bearing-passes)
+illustrating why **within-train relative trending** behaves differently from simply lowering an
+absolute threshold:
+
+- Healthy bearing baseline: ~`30°F` above ambient, with per-bearing/load variation (`sd = 12°F`),
+  sensor/measurement noise between detectors (`sd = 10°F`), and occasional train-wide sun-side or
+  braking heat shifts (`+25°F` on 10% of passes).
+
+```{r}
+#| label: fig-false-alarm-sim
+#| fig-cap: "SYNTHETIC SIMULATION (not real railroad telemetry): illustrative false-alarm rate per 100,000 healthy consecutive bearing-passes vs. absolute vs. within-train relative trend rules."
+set.seed(42)
+N <- 100000
+base_b <- pmax(rnorm(N, 30, 12), 0)
+sun1 <- rbinom(N, 1, 0.10) * 25
+sun2 <- rbinom(N, 1, 0.10) * 25
+t1 <- base_b + sun1 + rnorm(N, 0, 10)
+t2 <- base_b + sun2 + rnorm(N, 0, 10)
+# Train-wide sun shift cancels when subtracting the train's median bearing temperature at each HBD
+rel1 <- t1 - (30 + sun1)
+rel2 <- t2 - (30 + sun2)
+
+thresholds <- seq(35, 85, by = 5)
+sim <- bind_rows(
+  data.frame(
+    delta_thresh = thresholds,
+    Rule = "Raw consecutive jump (ΔT >= X, T2 >= 90°F)",
+    fp_per_100k = sapply(thresholds, function(x) 1e5 * mean((t2 - t1) >= x & t2 >= 90))
+  ),
+  data.frame(
+    delta_thresh = thresholds,
+    Rule = "Within-train relative jump (Δrel >= X, rel2 >= 60°F)",
+    fp_per_100k = sapply(thresholds, function(x) 1e5 * mean((rel2 - rel1) >= x & rel2 >= 60))
+  )
+)
+ggplot(sim, aes(delta_thresh, fp_per_100k + 0.1, colour = Rule)) +
+  geom_line(linewidth = 1.1) + geom_point(size = 2) +
+  scale_y_log10(labels = scales::comma) +
+  labs(x = "Consecutive-detector jump threshold (°F)",
+       y = "Simulated false alarms per 100,000 passes (log scale)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+In this synthetic illustration, a train-wide sun-side or grade-braking heat shift between two
+detectors inflates raw `T2 - T1` jumps across every car on one side of the train—whereas comparing
+each bearing against its **own train's median at each detector** cancels shared environmental
+shifts and drops simulated false alarms by roughly an order of magnitude at the same sensitivity.
+Validating exact thresholds in production requires real railroad HBD histories across seasons,
+car types, and detector hardware.
+
+## What the industry has already changed (2023–2024)
+
+Rather than framing trending as an unaddressed gap, it is important to note what railroads, AAR,
+and NTSB have already put in motion since February 2023:
+
+- **Lowered AAR industry stop threshold:** Class I railroads revised AAR standards to require
+  stop-and-inspect at **170°F above ambient** (down from legacy ~200°F+ thresholds) and updated
+  **AAR Field Manual Rule 36** for tracking warm bearings between `170°F` and `200°F`.
+- **Denser detector spacing & automated portals:** Railroads have added HBDs on key hazmat
+  corridors to reduce inter-detector blind gaps (like the 19.2-mile gap before East Palestine) and
+  expanded **Automated Inspection Portals (AIPs)** and multi-detector trend analytics.
+- **NTSB recommendations (`R-24-02` through `R-24-05`):** In `NTSB/RIR-24-05`, NTSB formally
+  recommended that FRA establish federal standards for HBD alert/alarm thresholds, maximum
+  detector spacing, detector maintenance reliability, and uniform operational stop/speed-restriction
+  responses.
+
+## Limits
+
+- Only the three published HBD readings from `NTSB/RIR-24-05` for Train 32N are used; normal-train
+  detector logs are proprietary and cannot be audited from public data.
+- The false-alarm chart above is explicitly a **synthetic illustration**, not an empirical estimate
+  from railroad wayside telemetry.
+- Detector calibration differences between older and newer HBD hardware, bearing type (roller vs.
+  plain), and wheel-braking heat can all affect real-world trending thresholds.

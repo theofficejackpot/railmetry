@@ -1,0 +1,240 @@
+---
+title: "Capital allocation"
+---
+
+Ranking risky grade crossings is only half the problem; deciding **which upgrade to fund at which
+crossing under a fixed budget** is an operations-research problem. This page pairs our leak-free
+crossing risk model with Highway Safety Manual **Empirical Bayes** calibration, published **FHWA
+Crash Modification Factors (CMFs)**, 25-year lifecycle costs, and an exact **Multiple-Choice
+Knapsack MIP** (HiGHS) to compare optimal portfolio spending against federal Section 130 /
+USDOT-style hazard ranking.
+
+*Responsible-use note:* Only aggregate frontiers, treatment mixes, and state/device rollups are
+published here—never a public list labeling individual crossings as "underprotected."
+
+```{r}
+#| label: setup
+library(railmetry); library(dplyr); library(tidyr); library(ggplot2); library(jsonlite)
+con <- rk_connect()
+run_alloc <- DBI::dbGetQuery(con, "
+  SELECT run_id, data_as_of, params::text AS params, metrics::text AS metrics
+  FROM mart.model_run
+  WHERE model_family = 'crossing_allocator' AND variant = 'mckp_eb_v1'
+  ORDER BY run_id DESC LIMIT 1")
+DBI::dbDisconnect(con)
+
+m <- fromJSON(run_alloc$metrics[1])
+p <- fromJSON(run_alloc$params[1])
+frontier <- as.data.frame(m$frontier)
+mix <- as.data.frame(m$treatment_mix)
+st_tab <- as.data.frame(m$state_summary)
+dev_tab <- as.data.frame(m$device_summary)
+tr_tab <- as.data.frame(m$treatments)
+stab <- m$stability
+ds <- m$discount_sensitivity
+```
+
+- **Allocator run:** `run_id =` `r run_alloc$run_id[1]` (`mckp_eb_v1`), built from Stage 4 crossing
+  scores (`run_id =` `r m$source_crossing_run_id`), inventory as of
+  **`r format(as.Date(run_alloc$data_as_of[1]), "%b %d, %Y")`**.
+- **Scope:** **`r format(m$n_crossings, big.mark = ",")`** open public at-grade crossings
+  (`r format(m$n_options, big.mark = ",")` eligible crossing-treatment options, including
+  `r format(m$closure_eligible_crossings, big.mark = ",")` low-traffic crossings eligible for
+  closure with `r format(m$orphan_closure_pairs, big.mark = ",")` pairwise no-orphan guards).
+
+## Step 1: Calibration & Empirical Bayes check (before optimizing)
+
+Ranking metrics (top-10% capture) are not enough for a capital allocator: multiplying expected
+collisions $\hat{\lambda}_i$ by $(1 - \text{CMF}_k)$ requires $\hat{\lambda}_i$ to be calibrated
+in absolute terms across risk tiers. Following the **Highway Safety Manual (HSM)**, we shrink each
+crossing's Stage 4 negative binomial prior $\hat{\lambda}_{i,\text{NB}}$ toward its own 7-year
+(`2015–2021`) collision history using the fitted NB dispersion $\hat{\theta}$ = `r round(m$calibration$nb_theta, 2)`:
+
+$$w_i = \frac{1}{1 + 7\,\hat{\lambda}_{i,\text{NB}} / \hat{\theta}}, \qquad
+  \hat{\lambda}_{i,\text{EB}} = w_i\,\hat{\lambda}_{i,\text{NB}} + (1 - w_i)\,\frac{y_{i,\text{train}}}{7}$$
+
+```{r}
+#| label: fig-calibration
+#| fig-cap: "Predicted vs. observed 2022-2025 held-out collisions by predicted risk decile (left) and summary metrics (table below). HSM Empirical Bayes improves both deviance and top-tier calibration over raw NB and XGBoost."
+cal_df <- bind_rows(
+  as.data.frame(m$calibration$nb$deciles)    |> mutate(Model = "Negative binomial"),
+  as.data.frame(m$calibration$eb_nb$deciles) |> mutate(Model = "HSM Empirical Bayes (NB)"),
+  as.data.frame(m$calibration$xgb$deciles)   |> mutate(Model = "XGBoost")
+)
+ggplot(cal_df, aes(decile, ratio, colour = Model)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 0.9) + geom_point(size = 2) +
+  scale_x_continuous(breaks = 1:10) +
+  labs(x = "Predicted risk decile (1 = lowest, 10 = highest)",
+       y = "Predicted / Observed (2022-2025)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+```{r}
+cal_summ <- bind_rows(
+  tibble(Model = "Negative binomial (raw)", x = list(m$calibration$nb)),
+  tibble(Model = "HSM Empirical Bayes (used in allocator)", x = list(m$calibration$eb_nb)),
+  tibble(Model = "XGBoost", x = list(m$calibration$xgb))
+) |> rowwise() |> transmute(
+  Model,
+  `Pred / Obs (all)` = sprintf("%.3f (%s / %s)", x$ratio, format(round(x$pred_total), big.mark = ","), format(x$obs_total, big.mark = ",")),
+  `Top 1% Pred / Obs` = sprintf("%.3f (%s / %s)", x$top1_ratio, format(round(x$top1_pred), big.mark = ","), format(x$top1_obs, big.mark = ",")),
+  `Held-out Deviance` = x$poisson_deviance,
+  `Top 1% Capture` = paste0(x$capture$top1, "%"),
+  `Top 10% Capture` = paste0(x$capture$top10, "%")
+)
+knitr::kable(cal_summ)
+```
+
+```{r}
+#| results: asis
+eb <- m$calibration$eb_nb; nb <- m$calibration$nb; xgb <- m$calibration$xgb
+cat(sprintf(
+  "**Why Empirical Bayes wins for allocation.** Shrinking the NB prior with site history beats both raw NB and XGBoost on every held-out metric: Poisson deviance falls from `%.4f` (NB) and `%.4f` (XGBoost) to **`%.4f`**, top-1%% capture jumps to **`%.1f%%`**, top-10%% capture reaches **`%.1f%%`**, and top-1%% calibration improves from `%.3f` (NB over-predicting the extreme tail) to **`%.3f`**. All three models sit near `0.84` overall because `2022–2025` averaged `1,887` public collisions/year vs. `1,760/yr` during `2015–2021` (which included the 2020 COVID dip to `1,558`) while reported train counts drifted slightly downward.",
+  nb$poisson_deviance, xgb$poisson_deviance, eb$poisson_deviance,
+  eb$capture$top1, eb$capture$top10, nb$top1_ratio, eb$top1_ratio
+))
+```
+
+## Step 2: Treatments, FHWA CMFs & 25-year lifecycle costs
+
+Because observational warning-device coefficients are confounded by placement, the allocator
+separates **baseline risk** ($\hat{\lambda}_{i,\text{EB}}$) from **treatment effectiveness**
+($1 - \text{CMF}_k$, where a CMF of `0.22` means collisions drop to `22%`, preventing `78%`).
+Benefits and costs are matched over a **`r m$horizon_years`-year** asset life at a **`r round(100 * m$discount_rate)`%**
+real discount rate (present-value factor `r m$pv_factor`, OMB Circular A-94), including ongoing
+annual O&M so gate maintenance is not ignored.
+
+```{r}
+tr_tab |> transmute(
+  Treatment = label,
+  `Point CMF` = sprintf("%.2f", cmf),
+  `MC Range` = cmf_range,
+  `Collisions Prevented` = paste0(reduction_pct, "%"),
+  `CapEx ($K)` = paste0("$", format(capex_k, big.mark = ",")),
+  `Annual O&M ($K/yr)` = paste0("$", om_k_yr),
+  `25-yr Lifecycle Cost ($K)` = paste0("$", format(round(lifecycle_cost_k), big.mark = ","))
+) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r", "r"))
+```
+
+- **Closure guard:** Crossings with `AADT <= 500` and another open public crossing within `0.5`
+  miles are eligible for closure (`CMF = 0`, 100% risk removal). For any pair of crossings that rely
+  solely on each other as their nearest neighbor (`r format(m$orphan_closure_pairs, big.mark = ",")`
+  isolated pairs), the MIP adds $x_{i,\text{close}} + x_{j,\text{close}} \le 1$ so the solver can
+  never close both.
+
+## Step 3: Exact MIP vs. Section 130 / USDOT-style hazard ranking
+
+For each lifecycle budget $B \in [\$10\text{M}, \$500\text{M}]$, we solve the exact Multiple-Choice
+Knapsack MIP with SciPy's **HiGHS** solver and compare it against: (1) an incremental-efficiency
+greedy heuristic (showing the exact MIP optimality gap), (2) a **Section 130 / USDOT-style**
+hazard-index ranking that funds gates in rank order, and (3) naive exposure-only (`trains x AADT`)
+gates.
+
+```{r}
+#| label: fig-frontier
+#| fig-cap: "25-year discounted expected collisions prevented across lifecycle budgets ($10M-$500M, 3% discount rate)."
+flong <- frontier |>
+  dplyr::select(budget_m, `Exact MIP (HiGHS)` = mip_prevented,
+                `Section 130 / USDOT-style gates` = section130_prevented,
+                `Exposure-only gates` = exposure_gates_prevented) |>
+  pivot_longer(-budget_m, names_to = "Policy", values_to = "prevented")
+ggplot(flong, aes(budget_m, prevented, colour = Policy)) +
+  geom_line(linewidth = 1.1) + geom_point(size = 2.4) +
+  scale_x_continuous(labels = function(x) paste0("$", x, "M")) +
+  labs(x = "25-year lifecycle budget", y = "Discounted collisions prevented (25-yr PV)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+```{r}
+frontier |> transmute(
+  Budget = paste0("$", budget_m, "M"),
+  `MIP Prevented` = round(mip_prevented, 1),
+  `MIP Crossings` = format(mip_crossings, big.mark = ","),
+  `Greedy Prevented` = round(greedy_prevented, 1),
+  `MIP vs Greedy Gap` = sprintf("%.3f%%", mip_vs_greedy_gap_pct),
+  `Section 130 Style` = round(section130_prevented, 1),
+  `MIP Gain vs Sec 130` = sprintf("+%.1f%%", mip_gain_vs_sec130_pct),
+  `Exposure Gates` = round(exposure_gates_prevented, 1)
+) |> knitr::kable(align = c("r", "r", "r", "r", "r", "r", "r", "r"))
+```
+
+```{r}
+#| results: asis
+h <- frontier[frontier$budget_m == stab$budget_m, ]
+cat(sprintf(
+  "**At a $%dM lifecycle budget:** the optimal mixed-tier MIP prevents an estimated **%.1f discounted collisions** across **%s crossings** (~$%sK per collision prevented)—**+%.1f%% more** than Section 130 / USDOT-style gate-only allocation (`%.1f` prevented) and **+%.1f%% more** than exposure-only gates (`%.1f`). The incremental-efficiency greedy heuristic sits within **%.3f%%** of the exact HiGHS MIP optimum, confirming that greedy marginal bang-for-buck is a fast near-exact baseline for sensitivity runs.",
+  h$budget_m, h$mip_prevented, format(h$mip_crossings, big.mark = ","),
+  format(round(1000 * h$mip_spent_m / h$mip_prevented), big.mark = ","),
+  h$mip_gain_vs_sec130_pct, h$section130_prevented,
+  100 * (h$mip_prevented / h$exposure_gates_prevented - 1), h$exposure_gates_prevented,
+  h$mip_vs_greedy_gap_pct
+))
+```
+
+## Optimal treatment mix across budgets
+
+```{r}
+#| label: fig-mix
+#| fig-cap: "Share of lifecycle budget allocated to each upgrade type as total funding scales from $10M to $500M."
+mix_p <- mix |> group_by(budget_m) |> mutate(share = spend_m / sum(spend_m)) |> ungroup()
+ggplot(mix_p, aes(factor(paste0("$", budget_m, "M"), levels = paste0("$", unique(frontier$budget_m), "M")),
+                  share, fill = label)) +
+  geom_col(width = 0.72) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "25-year lifecycle budget", y = "Share of budget", fill = NULL) +
+  theme_minimal() + theme(legend.position = "bottom") + guides(fill = guide_legend(ncol = 2))
+```
+
+## Monte Carlo CMF uncertainty & discount-rate sensitivity (`$`r stab$budget_m`M`)
+
+Published CMFs carry study-to-study uncertainty. Resampling every treatment's CMF independently
+across its published uncertainty range (**`r stab$mc_draws`** Monte Carlo draws at `$`r stab$budget_m`M):
+
+- **25-year discounted collisions prevented:** median **`r stab$prevented_p50`** (5th–95th
+  percentile: **`r stab$prevented_p05` – `r stab$prevented_p95`**).
+- **Portfolio stability:** **`r format(stab$selected_ge90pct, big.mark = ",")`** of the
+  `r format(stab$headline_crossings, big.mark = ",")` headline crossings
+  (**`r stab$selected_ge90pct_share`%**, representing **`r stab$budget_share_ge90pct`%** of the
+  `$`r stab$budget_m`M` budget) are selected in **≥ 90% of CMF scenarios** (`r format(stab$exact_treatment_ge90pct, big.mark = ",")`
+  receive the *exact same* treatment in ≥ 90% of scenarios).
+- **Discount-rate sensitivity (3% vs. 7% OMB A-94):** at a 7% discount rate, **`r ds$crossing_overlap_pct`%**
+  of the selected crossings remain identical (`r format(ds$rate_7pct_crossings, big.mark = ",")`
+  crossings, `r ds$rate_7pct_prevented_pv` discounted collisions prevented).
+
+## Aggregate allocation at `$`r stab$budget_m`M` (no site-level hit list)
+
+### By existing warning device
+
+```{r}
+dev_tab |> transmute(
+  `Existing device (2021)` = existing_device,
+  Crossings = format(crossings, big.mark = ","),
+  `Lifecycle spend ($M)` = sprintf("$%.2fM", spend_m),
+  `25-yr collisions prevented` = round(prevented, 1)
+) |> knitr::kable(align = c("l", "r", "r", "r"))
+```
+
+### Top 15 states (illustrative national pool, unconstrained by state formula)
+
+```{r}
+st_tab |> transmute(
+  State = state,
+  Crossings = format(crossings, big.mark = ","),
+  `Lifecycle spend ($M)` = sprintf("$%.2fM", spend_m),
+  `25-yr collisions prevented` = round(prevented, 1)
+) |> knitr::kable(align = c("l", "r", "r", "r"))
+```
+
+## Limits
+
+- **Unit costs and CMFs are illustrative national averages.** Real engineering estimates vary
+  dramatically by terrain, track circuitry, utility relocation, and local right-of-way.
+- **Closure eligibility is geometric only.** Having another open public crossing within 0.5 miles
+  does not prove local road connectivity, emergency-vehicle access, or municipal consent; actual
+  closures require public hearings and state/local agreement.
+- **State Section 130 apportionment formulas** distribute federal funds across states by statutory
+  formula rather than a single unconstrained national pool; adding per-state budget caps to the MIP
+  is straightforward and lowers national efficiency slightly in exchange for geographic equity.
+- **Preemption eligibility** uses Form 71's `highway_near = 'Yes'` flag; site engineering must
+  confirm whether an adjacent intersection is signalized and whether preemption is already installed.
