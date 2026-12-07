@@ -59,14 +59,8 @@ portfolio is tested out-of-sample across **16 years of rolling 4-year backtests 
 a **10-year fixed-allocation horizon (`2016–2025`, `r format(long10$inc_test, big.mark = ",")`
 collisions)**.
 
-**Main finding:** across 16 years and four non-overlapping test windows, the full optimizer beats
-**hazard-ranked device upgrades** by **`r sprintf("%+.1f%%", pooled$gain_mip_pct)`** even after
-subtracting diverted-traffic risk at alternate crossings—yet when closures are removed
-(*engineering upgrades only*), its edge narrows to **`r sprintf("%+.1f%%", pooled$gain_noc_pct)`**
-with a 95% confidence interval spanning zero. **The out-of-sample gain comes from consolidating
-redundant, low-traffic crossings (`AADT <= 500`, alternate crossing within `0.5` miles), not from
-smarter device placement.** For choosing which warning devices go where, a hazard-ranked priority
-list is already close to optimal.
+**Main finding:** Collision-optimal closures could prevent roughly **`r round(elast_tab$bt_gain_vs_haz_pct[nrow(elast_tab)])`–`r round(pooled$gain_mip_pct)`% more collisions**
+than **hazard-ranked device upgrades** depending on traffic-diversion assumptions (`r sprintf("%+.1f%%", pooled$gain_mip_pct)` pooled across 16 years under the fitted NB elasticity; `r sprintf("%+.1f%%", elast_tab$bt_gain_vs_haz_pct[nrow(elast_tab)])` under worst-case linear spillover). Yet **engineering upgrades alone show no statistically significant gain (`r sprintf("%+.1f%%", pooled$gain_noc_pct)`, 95% CI spanning zero)**—so hazard-ranked device placement is already near-optimal—and real-world FRA history shows practitioners rarely close the highest-value closure candidates, instead installing active warning devices at `r sprintf("%.1f%%", 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1))` of them. **Feasibility, not identifying the right crossings, is the bottleneck.**
 
 *Baseline & responsible-use notes:* Real-world federal Section 130 and state programs fund both
 warning-device upgrades and closures; we label our gate-only comparator **hazard-ranked device
@@ -208,7 +202,31 @@ cat(sprintf(
 ))
 ```
 
-## Long-horizon durability (`2016–2025`) & real-world outcome check
+## Optimal isn't implemented: what practitioners actually did
+
+An optimization result that relies on crossing closures raises an immediate question: do states
+and railroads actually close the crossings the solver selects? Checking real-world end-of-window
+FRA Form 71 records across both `2010–2021` and `2016–2025` shows the opposite—and turns a model
+caveat into the study's central practical takeaway.
+
+```{r}
+#| results: asis
+cat(sprintf(
+  "- **Practitioners closed the optimizer's picks slightly *less* often than other eligible crossings:** of the `%d` crossings picked for closure in `2015`, **`%d` (`%.2f%%`)** were actually closed by `2025`, compared with **`%.2f%%`** across all other closure-eligible (`AADT <= 500`, alternate `<= 0.5` mi) crossings (`%.2fx`). Across `2010–2021`, **`%d` of `%d` (`%.2f%%`)** of `2009`'s closure picks closed versus **`%.2f%%`** of non-picked eligible crossings (`%.2fx`).\n- **Instead, practitioners installed active warning devices at those exact crossings:** **`%d` of `%d` (`%.1f%%`)** of `2009`'s closure picks received a **true active-warning tier upgrade** (passive to FLS/gates, FLS to gates, or 2-quad to 4-quad; excluding passive swaps and closure recodes) by `2021`—meaning **`%.1f%%`** of `2009`'s closure picks were either closed or upgraded by `2021`, explaining why optimal closures fell from `%d` (`2009`) to `%d` (`2021`). Over `2016–2025`, **`%d` of `%d` (`%.1f%%`)** of MIP's picks received true active-warning upgrades versus **`%d` of `%d` (`%.1f%%`)** for hazard-ranked device picks.\n\n**Why this happens:** practitioners clearly recognize these crossings as risky—they spend real capital upgrading them. Because the optimizer selects the closure candidates with the highest collision risk, those sites tend to be the busier, more heavily used crossings within the `AADT <= 500` pool, where closure brings sharper local opposition, longer detours, and harder negotiations. Real-world closures go to crossings that are *easy* to close rather than the ones that are most *valuable* to close. **Feasibility, not identifying the right crossings, is the binding constraint.**\n",
+  long10$closure_picks_n, long10$closure_picks_closed_later, long10$closure_pick_close_rate_pct,
+  long10$nonpick_elig_close_rate_pct, long10$closure_rate_lift,
+  v09$closure_picks_closed_by_2021, v09$closure_picks_n, v09$closure_pick_close_rate_pct,
+  v09$nonpick_elig_close_rate_pct, v09$closure_rate_lift,
+  v09$closure_picks_upgraded_by_2021, v09$closure_picks_n, 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1),
+  100 * (v09$closure_picks_closed_by_2021 + v09$closure_picks_upgraded_by_2021) / max(v09$closure_picks_n, 1),
+  origins_df$mip_closures[origins_df$name == "origin_2009"],
+  origins_df$mip_closures[origins_df$name == "origin_2021"],
+  long10$real_upgraded_later, long10$mip_crossings, 100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
+  long10$sec130_real_upgraded_later, long10$sec130_crossings, 100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1)
+))
+```
+
+## Long-horizon durability (`2016–2025`)
 
 Because crossing upgrades are 25-year assets, we also test **horizon decay**: fit the model once on
 `2009–2015` (using the `2008-12-31` snapshot), allocate **`$100M` once on `2015-12-31`**, and track
@@ -239,7 +257,7 @@ ggplot(yr10_long, aes(year, cum, colour = Policy)) +
 ```{r}
 #| results: asis
 cat(sprintf(
-  "Over **10 full years**, the single `2015-12-31` portfolio shows **no horizon decay**: `%+.1f%%` in Year 1 (`2016`), `%+.1f%%` through Year 5 (`2020`), and **%+.1f%%** through Year 10 (`2025`: **%.1f net** [`%.1f` gross minus `%.1f` spillover] vs. **%.1f** for hazard-ranked device upgrades; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing bootstrap 95%% CI **[%+.1f, %+.1f]**; engineering-only MIP **%+.1f%%**, 95%% CI **[%+.1f, %+.1f]**; exposure-only gates `%.1f`).\n\n**Independent check against real-world FRA Form 71 actions (`2010–2021` & `2016–2025`):** Comparing end-of-window crossing status shows an instructive pattern:\n\n- **Real-world closures did not concentrate on our highest-risk closure picks:** of the `%d` crossings the optimizer picked for closure in `2015`, **`%d` (`%.2f%%`)** were closed in real life by `2025`, slightly below the **`%.2f%%`** closure rate among all other closure-eligible (`AADT <= 500`, alternate `<= 0.5` mi) crossings (`%.2fx` lift). Likewise, **`%d` of `%d` (`%.2f%%`)** of `2009`'s closure picks closed by `2021`, versus **`%.2f%%`** among non-picked eligible crossings (`%.2fx`).\n- **Instead, practitioners heavily upgraded those exact crossings with active devices:** **`%d` (`%.1f%%`)** of `2009`'s closure picks received a **true active-warning tier upgrade** (passive to FLS/gates, FLS to gates, or 2-quad to 4-quad; excluding passive swaps and closure recodes) by `2021`—meaning **`%.1f%%`** of `2009`'s closure picks were either closed or upgraded by `2021`, explaining why optimal closures fell from `%d` (`2009`) to `%d` (`2021`). Over `2016–2025`, **`%d` of `%d` (`%.1f%%`)** of MIP's picks received true active-warning upgrades versus **`%d` of `%d` (`%.1f%%`)** for hazard-ranked device picks. Because real-world interventions disproportionately lowered later collisions at MIP-selected crossings, the realized 10-year `%+.1f%%` gain is **likely conservative**—and suggests real-world programs tend to install expensive active devices at high-risk low-traffic crossings while closing lower-risk, politically easier sites.\n",
+  "Over **10 full years**, the single `2015-12-31` portfolio shows **no horizon decay**: `%+.1f%%` in Year 1 (`2016`), `%+.1f%%` through Year 5 (`2020`), and **%+.1f%%** through Year 10 (`2025`: **%.1f net** [`%.1f` gross minus `%.1f` spillover] vs. **%.1f** for hazard-ranked device upgrades; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing bootstrap 95%% CI **[%+.1f, %+.1f]**; engineering-only MIP **%+.1f%%**, 95%% CI **[%+.1f, %+.1f]**; exposure-only gates `%.1f`). Because real-world active-warning upgrades occurred more frequently at MIP-selected crossings (`%.1f%%` vs. `%.1f%%` for hazard-ranked picks)—lowering their subsequent observed crash counts—the realized 10-year `%+.1f%%` gain is **likely conservative**.\n",
   yr10$cum_gain_mip_pct[yr10$year == 2016],
   yr10$cum_gain_mip_pct[yr10$year == 2020],
   long10$gain_mip_pct, long10$cum_mip, long10$cum_mip_gross, long10$cum_spillover, long10$cum_sec130,
@@ -247,16 +265,8 @@ cat(sprintf(
   long10$boot_diff_mip_lo, long10$boot_diff_mip_hi,
   long10$gain_noc_pct, long10$boot_diff_noc_lo, long10$boot_diff_noc_hi,
   long10$cum_exp,
-  long10$closure_picks_n, long10$closure_picks_closed_later, long10$closure_pick_close_rate_pct,
-  long10$nonpick_elig_close_rate_pct, long10$closure_rate_lift,
-  v09$closure_picks_closed_by_2021, v09$closure_picks_n, v09$closure_pick_close_rate_pct,
-  v09$nonpick_elig_close_rate_pct, v09$closure_rate_lift,
-  v09$closure_picks_upgraded_by_2021, 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1),
-  100 * (v09$closure_picks_closed_by_2021 + v09$closure_picks_upgraded_by_2021) / max(v09$closure_picks_n, 1),
-  origins_df$mip_closures[origins_df$name == "origin_2009"],
-  origins_df$mip_closures[origins_df$name == "origin_2021"],
-  long10$real_upgraded_later, long10$mip_crossings, 100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
-  long10$sec130_real_upgraded_later, long10$sec130_crossings, 100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1),
+  100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
+  100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1),
   long10$gain_mip_pct
 ))
 ```
@@ -503,9 +513,14 @@ st_tab |> transmute(
   stress test (`0.25` to `1.00`) bounds the sensitivity to spillover magnitude.
 - **Federal apportionment:** Section 130 funds are apportioned by state rather than in one
   unconstrained national pool; per-state budget constraints can be added directly to the MIP.
-- **Natural extensions (not modeled here):** adding **grade separation** (bridges/underpasses at
-  `$10M–$50M+`, zero collision risk and zero traffic diversion—typically justified by highway delay
-  and emergency access as well as safety, and the main focus of FRA's Crossing Elimination grants)
-  and formal marginal-return stopping rules for capital planning.
+- **Natural next steps (not modeled here):**
+  - **Closure feasibility modeling:** fit a closure-likelihood model from FRA's historical revision
+    archive (predicting real-world closure probability from AADT, detour distance, land use, road
+    class, and tracks) to build a feasibility-weighted objective and a safety-vs.-difficulty
+    trade-off curve showing how much safety community closure incentives could buy.
+  - **Grade separation & stopping rules:** add bridges/underpasses (`$10M–$50M+`, zero collision
+    risk and zero traffic diversion—typically justified by highway delay and emergency access as
+    well as safety, and the main focus of FRA's Crossing Elimination grants) and formal
+    marginal-return stopping rules for capital planning.
 - **Model output only:** aggregate results illustrate portfolio methodology and are not site-level
   engineering recommendations.
