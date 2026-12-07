@@ -34,7 +34,8 @@ def main(argv=None) -> None:
     lk.add_argument("--threshold", type=float, default=0.0)
     sub.add_parser("match-track", help="assign accidents to rail lines and subdivisions")
     sub.add_parser("build-sections", help="subdivision shapes and typical train counts")
-    sub.add_parser("build-crossing-snapshots", help="build field-wise as-of crossing snapshots and churn audit")
+    snap = sub.add_parser("build-crossing-snapshots", help="build field-wise as-of crossing snapshots and churn audit")
+    snap.add_argument("--all-origins", action="store_true", help="include all 10 historical cutoffs (2002-2021) for rolling backtests")
     sub.add_parser("run-allocator", help="run crossing safety capital allocator (HiGHS MIP + EB + MC stability)")
     rb = sub.add_parser("run-rolling-backtest", help="run 16-yr multi-origin and 10-yr allocator backtests")
     rb.add_argument("--manifest", required=True, help="manifest.json written by r/railmetry/scripts/fit_rolling_origins.R")
@@ -107,7 +108,8 @@ def main(argv=None) -> None:
             print(f"built {sections.build(conn)} subdivisions")
         elif a.cmd == "build-crossing-snapshots":
             db.migrate(conn)
-            counts = crossings.build_snapshots(conn)
+            cutoffs = (*crossings.ROLLING_CUTOFFS, crossings.CURRENT_SENTINEL) if a.all_origins else (*crossings.DEFAULT_CUTOFFS, crossings.CURRENT_SENTINEL)
+            counts = crossings.build_snapshots(conn, cutoffs=cutoffs)
             print("snapshots:", {str(k): v for k, v in counts.items()})
             rows = crossings.run_churn_audit(conn)
             for row in rows:
@@ -119,13 +121,20 @@ def main(argv=None) -> None:
             db.migrate(conn)
             s = allocator.run_allocator(conn)
             print(f"Persisted crossing_allocator run_id={s['run_id']} ({s['n_crossings']:,} crossings, "
-                  f"{s['closure_eligible_crossings']:,} closure-eligible, {s['orphan_closure_pairs']:,} isolated pairs)")
-            print("\n=== Modeled 25-yr PV Frontier & ACTUAL 2022-2025 Backtest ===")
+                  f"{s['closure_eligible_crossings']:,} net-positive closure-eligible, {s['orphan_closure_pairs']:,} closure-guard pairs)")
+            dv = s["diversion_summary"]
+            print(f"\n=== Diverted-Traffic Closure Accounting ($100M, fitted beta_aadt={dv['beta_aadt_fitted']:.3f}) ===")
+            print(f"  Closures: {dv['total_closures']} ({dv['closures_to_grade_sep']} to overpass/underpass, {dv['closures_to_at_grade']} to at-grade; "
+                  f"{dv['closures_passive']} passive, {dv['closures_active']} active)")
+            print(f"  2022-2025 backtest: gross={dv['bt_gross']:.1f}, spillover=-{dv['bt_spillover_penalty']:.1f}, net={dv['bt_net']:.1f}")
+            for row in dv["elasticity_sensitivity"]:
+                print(f"    {row['scenario']:26s} | closures={row['closures']:3d} | BT gross={row['bt_gross']:5.1f} | spill=-{row['bt_spillover']:4.1f} | net={row['bt_net']:5.1f} ({row['bt_gain_vs_haz_pct']:+.1f}% vs HazRank)")
+            print("\n=== Modeled 25-yr PV Frontier & ACTUAL 2022-2025 Backtest (Net of Diversion) ===")
             for f in s["frontier"]:
                 print(f"  ${f['budget_m']:3d}M | 25yr MIP={f['mip_prevented']:6.1f} (NoClose={f['noc_prevented']:6.1f}) "
-                      f"vs Sec130={f['section130_prevented']:6.1f} (+{f['mip_gain_vs_sec130_pct']:.1f}% / +{f['noc_gain_vs_sec130_pct']:.1f}%) "
-                      f"|| BT(22-25) MIP={f['bt_mip']:5.1f} (NoClose={f['bt_noc']:5.1f}) vs Sec130={f['bt_sec130']:5.1f} "
-                      f"(+{f['bt_mip_gain_vs_sec130_pct']:.1f}% / +{f['bt_noc_gain_vs_sec130_pct']:.1f}%)")
+                      f"vs HazRank={f['section130_prevented']:6.1f} ({f['mip_gain_vs_sec130_pct']:+.1f}% / {f['noc_gain_vs_sec130_pct']:+.1f}%) "
+                      f"|| BT(22-25) MIP={f['bt_mip']:5.1f} (NoClose={f['bt_noc']:5.1f}) vs HazRank={f['bt_sec130']:5.1f} "
+                      f"({f['bt_mip_gain_vs_sec130_pct']:+.1f}% / {f['bt_noc_gain_vs_sec130_pct']:+.1f}%)")
             print("\n=== $100M Treatment Mix ===")
             for m in s["treatment_mix"]:
                 if m["budget_m"] == 100:
@@ -133,30 +142,31 @@ def main(argv=None) -> None:
             st = s["stability"]
             print(f"\n=== Fixed-Portfolio Uncertainty & Paired Gain (${st['budget_m']}M, M={st['mc_draws']}) ===")
             print(f"  Fixed MIP 25-yr PV: point={st['fixed_pv_point']}, p05={st['fixed_pv_p05']}, p50={st['fixed_pv_p50']}, p95={st['fixed_pv_p95']}")
-            print(f"  Paired 25-yr gain (MIP - Sec130): p50={st['paired_pv_gain_p50']} (p05-p95: {st['paired_pv_gain_p05']}..{st['paired_pv_gain_p95']})")
-            print(f"  Paired 25-yr gain (NoClose - Sec130): p50={st['paired_noc_pv_gain_p50']} (p05-p95: {st['paired_noc_pv_gain_p05']}..{st['paired_noc_pv_gain_p95']})")
-            print(f"  ACTUAL 2022-2025 Backtest ($100M): MIP={st['bt_mip_point']} | NoClose={st['bt_noc_point']} | Sec130={st['bt_sec130_point']} | ExpGates={st['bt_exp_point']}")
-            print(f"    Paired CMF gain MIP vs Sec130: +{st['bt_gain_pct_p50']}% (p05-p95: +{st['bt_gain_pct_p05']}%..+{st['bt_gain_pct_p95']}%) | +{st['bt_gain_cmf_p50']} ({st['bt_gain_cmf_p05']}..{st['bt_gain_cmf_p95']})")
-            print(f"    Paired CMF gain NoClose vs Sec130: +{st['bt_noc_gain_pct_p50']}% (p05-p95: +{st['bt_noc_gain_pct_p05']}%..+{st['bt_noc_gain_pct_p95']}%)")
-            print(f"    Paired crossing bootstrap 95% CI (MIP - Sec130): [{st['bt_boot_diff_mip_lo']}, {st['bt_boot_diff_mip_hi']}] | (NoClose - Sec130): [{st['bt_boot_diff_noc_lo']}, {st['bt_boot_diff_noc_hi']}]")
+            print(f"  Paired 25-yr gain (MIP - HazRank): p50={st['paired_pv_gain_p50']} (p05-p95: {st['paired_pv_gain_p05']}..{st['paired_pv_gain_p95']})")
+            print(f"  Paired 25-yr gain (NoClose - HazRank): p50={st['paired_noc_pv_gain_p50']} (p05-p95: {st['paired_noc_pv_gain_p05']}..{st['paired_noc_pv_gain_p95']})")
+            print(f"  ACTUAL 2022-2025 Backtest ($100M): MIP={st['bt_mip_point']} | NoClose={st['bt_noc_point']} | HazRank={st['bt_sec130_point']} | ExpGates={st['bt_exp_point']}")
+            print(f"    Paired CMF gain MIP vs HazRank: {st['bt_gain_pct_p50']:+.1f}% (p05-p95: {st['bt_gain_pct_p05']:+.1f}%..{st['bt_gain_pct_p95']:+.1f}%)")
+            print(f"    Paired crossing bootstrap 95% CI (MIP - HazRank): [{st['bt_boot_diff_mip_lo']:+.1f}, {st['bt_boot_diff_mip_hi']:+.1f}] | (NoClose - HazRank): [{st['bt_boot_diff_noc_lo']:+.1f}, {st['bt_boot_diff_noc_hi']:+.1f}]")
             print(f"  Selection stability (>=90% scenarios): {st['selected_ge90pct']}/{st['headline_crossings']} ({st['selected_ge90pct_share']}%, {st['budget_share_ge90pct']}% of budget)")
         elif a.cmd == "run-rolling-backtest":
             db.migrate(conn)
             s = allocator.run_rolling_backtest(conn, a.manifest)
             print(f"Persisted rolling_backtest_v1 run_id={s['run_id']}")
-            print("\n=== 16-Year 4-Origin Rolling Backtest ($100M each, 4-yr realized windows) ===")
+            print("\n=== 16-Year 4-Origin Rolling Backtest ($100M each, net of diverted traffic) ===")
             for o in s["origins"]:
-                print(f"  {o['test_window']} (inc={o['inc_test']:5d}) | MIP={o['bt_mip']:5.1f} (+{o['gain_mip_pct']:4.1f}%, CI [{o['boot_mip_lo']:+5.1f},{o['boot_mip_hi']:+5.1f}]) "
+                print(f"  {o['test_window']} (inc={o['inc_test']:5d}) | MIP={o['bt_mip']:5.1f} (gross={o['bt_mip_gross']:5.1f}, spill=-{o['bt_spillover']:4.1f}, {o['gain_mip_pct']:+5.1f}%, CI [{o['boot_mip_lo']:+5.1f},{o['boot_mip_hi']:+5.1f}]) "
                       f"| NoClose={o['bt_noc']:5.1f} ({o['gain_noc_pct']:+5.1f}%, CI [{o['boot_noc_lo']:+5.1f},{o['boot_noc_hi']:+5.1f}]) "
-                      f"| Sec130={o['bt_sec130']:5.1f} | Exp={o['bt_exp']:5.1f} | later_closed={o['real_closed_later']} wd_chg={o['real_wd_changed_later']}")
+                      f"| HazRank={o['bt_sec130']:5.1f} | Exp={o['bt_exp']:5.1f} | closed={o['real_closed_later']} upg={o['real_upgraded_later']}")
             p = s["pooled_16yr"]
-            print(f"  POOLED 16-YR (inc={p['total_test_collisions']:,}) | MIP={p['bt_mip']:.1f} (+{p['gain_mip_pct']:.1f}%, CMF p05-p95 +{p['cmf_gain_mip_pct_p05']}..+{p['cmf_gain_mip_pct_p95']}%, boot [{p['boot_diff_mip_lo']:+.1f},{p['boot_diff_mip_hi']:+.1f}]) "
-                  f"| NoClose={p['bt_noc']:.1f} ({p['gain_noc_pct']:+.1f}%, boot [{p['boot_diff_noc_lo']:+.1f},{p['boot_diff_noc_hi']:+.1f}]) | Sec130={p['bt_sec130']:.1f}")
+            print(f"  POOLED 16-YR (inc={p['total_test_collisions']:,}) | MIP={p['bt_mip']:.1f} (gross={p['bt_mip_gross']:.1f}, spill=-{p['bt_spillover']:.1f}, {p['gain_mip_pct']:+.1f}%, CMF p05-p95 {p['cmf_gain_mip_pct_p05']:+.1f}..{p['cmf_gain_mip_pct_p95']:+.1f}%, boot [{p['boot_diff_mip_lo']:+.1f},{p['boot_diff_mip_hi']:+.1f}]) "
+                  f"| NoClose={p['bt_noc']:.1f} ({p['gain_noc_pct']:+.1f}%, boot [{p['boot_diff_noc_lo']:+.1f},{p['boot_diff_noc_hi']:+.1f}]) | HazRank={p['bt_sec130']:.1f}")
+            v09 = p["origin_2009_to_2021"]
+            print(f"  2009 closure picks by 2021: {v09['closure_picks_closed_by_2021']}/{v09['closure_picks_n']} closed ({v09['closure_pick_close_rate_pct']:.2f}% vs {v09['nonpick_elig_close_rate_pct']:.2f}% non-picked eligible = {v09['closure_rate_lift']:.2f}x lift; {v09['closure_picks_upgraded_by_2021']} true upgrades)")
             l10 = s["long_10yr"]
             print(f"\n=== 10-Year Long-Horizon Backtest (2015-12-31 -> 2016-2025, inc={l10['inc_test']:,}, $100M) ===")
-            print(f"  CUMULATIVE 10-YR | MIP={l10['cum_mip']:.1f} (+{l10['gain_mip_pct']:.1f}%, boot [{l10['boot_diff_mip_lo']:+.1f},{l10['boot_diff_mip_hi']:+.1f}]) "
-                  f"| NoClose={l10['cum_noc']:.1f} ({l10['gain_noc_pct']:+.1f}%, boot [{l10['boot_diff_noc_lo']:+.1f},{l10['boot_diff_noc_hi']:+.1f}]) "
-                  f"| Sec130={l10['cum_sec130']:.1f} | Exp={l10['cum_exp']:.1f} | real_closed={l10['real_closed_later']} wd_chg={l10['real_wd_changed_later']}")
+            print(f"  CUMULATIVE 10-YR | MIP={l10['cum_mip']:.1f} (gross={l10['cum_mip_gross']:.1f}, spill=-{l10['cum_spillover']:.1f}, {l10['gain_mip_pct']:+.1f}%, boot [{l10['boot_diff_mip_lo']:+.1f},{l10['boot_diff_mip_hi']:+.1f}]) "
+                  f"| NoClose={l10['cum_noc']:.1f} ({l10['gain_noc_pct']:+.1f}%, boot [{l10['boot_diff_noc_lo']:+.1f},{l10['boot_diff_noc_hi']:+.1f}]) | HazRank={l10['cum_sec130']:.1f} | Exp={l10['cum_exp']:.1f}")
+            print(f"  2015 closure picks by 2025: {l10['closure_picks_closed_later']}/{l10['closure_picks_n']} closed ({l10['closure_pick_close_rate_pct']:.2f}% vs {l10['nonpick_elig_close_rate_pct']:.2f}% non-picked eligible = {l10['closure_rate_lift']:.2f}x lift; MIP true upgrades={l10['real_upgraded_later']} vs HazRank={l10['sec130_real_upgraded_later']})")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")

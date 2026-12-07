@@ -21,6 +21,11 @@ from railmetry.sources.base import NotReady
 log = logging.getLogger("railmetry")
 
 DEFAULT_CUTOFFS = (date(2014, 12, 31), date(2021, 12, 31))
+ROLLING_CUTOFFS = (
+    date(2002, 12, 31), date(2006, 12, 31), date(2008, 12, 31), date(2009, 12, 31),
+    date(2010, 12, 31), date(2013, 12, 31), date(2014, 12, 31), date(2015, 12, 31),
+    date(2017, 12, 31), date(2021, 12, 31),
+)
 CURRENT_SENTINEL = date(2099, 12, 31)   # field-wise latest state as of today (for churn comparison)
 
 # Deterministic recency order within a crossing_id:
@@ -187,6 +192,7 @@ def build_snapshots(conn: psycopg.Connection,
     if inv_n == 0 or hist_n == 0:
         raise NotReady(f"crossing inventory ({inv_n}) and history ({hist_n}) must both be loaded")
 
+    conn.commit()  # end read-only implicit transaction so with conn.transaction() is top-level
     counts: dict[date, int] = {}
     sql = _snapshot_sql()
     with conn.transaction():
@@ -195,7 +201,6 @@ def build_snapshots(conn: psycopg.Connection,
             cur = conn.execute(sql, {"cutoff": cutoff})
             counts[cutoff] = cur.rowcount
             log.info("built crossing snapshot as of %s: %d crossings", cutoff, cur.rowcount)
-    conn.commit()
     return counts
 
 
@@ -215,6 +220,7 @@ def run_churn_audit(conn: psycopg.Connection,
     if not need.issubset(have):
         raise NotReady(f"crossing snapshots missing cutoffs {sorted(need - have)}; run build-crossing-snapshots")
 
+    conn.commit()  # end read-only implicit transaction so with conn.transaction() is top-level
     results: list[dict] = []
     with conn.transaction():
         conn.execute("TRUNCATE mart.crossing_churn_audit")
@@ -309,5 +315,4 @@ def run_churn_audit(conn: psycopg.Connection,
                 "n_rev_yes": n_rev_yes, "churn_yes": c_yes,
                 "ratio": ratio, "null_pre2015": null_pre, "null_post2015": null_post,
             })
-    conn.commit()
     return results

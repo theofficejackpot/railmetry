@@ -17,7 +17,6 @@ suppressPackageStartupMessages({
 })
 
 con <- rk_connect()
-on.exit(dbDisconnect(con), add = TRUE)
 
 data_as_of <- as.character(dbGetQuery(con, "SELECT max(revision_date)::date AS d FROM clean.fra_crossing_inventory")$d)
 if (is.na(data_as_of) || !nzchar(data_as_of)) data_as_of <- as.character(Sys.Date())
@@ -158,15 +157,24 @@ fit_stage <- function(tr_raw, te_raw, rich = FALSE, nrounds = 300, seed = 42) {
   p_xgb  <- as.numeric(predict(xgb,  xgb.DMatrix(Xte))) / n_train_yrs
   bench  <- coalesce(te$trains_per_day, 0) * coalesce(te$aadt, 0)
 
-  # Map y_train onto test crossing IDs for the top-crossings table
-  y_tr_map <- setNames(as.integer(tr$y), tr$crossing_id)
+  # Training-period crash history at every test crossing (including crossings opened/reclassified
+  # between train_snap and alloc_snap, so newly opened crossings are not silently zeroed out).
+  tr_inc_all <- dbGetQuery(con, sprintf("
+    SELECT crossing_id, count(*)::int AS y_tr
+    FROM clean.fra_crossing_incidents
+    WHERE crossing_id IS NOT NULL AND extract(year FROM incident_date)::int BETWEEN %d AND %d
+    GROUP BY 1
+  ", min(train_years), max(train_years)))
+  y_tr_map <- setNames(as.integer(tr_inc_all$y_tr), tr_inc_all$crossing_id)
   y_train_for_te <- as.integer(coalesce(unname(y_tr_map[te$crossing_id]), 0L))
 
+  beta_aadt <- unname(coef(nb)["log_aadt"])
   list(
     tr = tr, te = te, feats = feats,
     pois = p_pois, nb = p_nb, xgb = p_xgb, exposure_only = bench,
     y_train_for_te = y_train_for_te,
-    dispersion = disp, nb_theta = nb$theta,
+    dispersion = disp, nb_theta = as.numeric(nb$theta),
+    beta_aadt = if (is.na(beta_aadt)) 0.25 else as.numeric(beta_aadt),
     deviance = c(
       pois = poisson_dev(p_pois, te$y, n_test_yrs),
       nb   = poisson_dev(p_nb,   te$y, n_test_yrs),
@@ -246,7 +254,8 @@ persist_stage <- function(variant, stage_obj, boot_prefix, params_list, extra_me
       n_train = stage_obj$n_train, inc_train = stage_obj$inc_train,
       n_test = stage_obj$n_test, inc_test = stage_obj$inc_test,
       dispersion = round(stage_obj$dispersion, 4),
-      nb_theta = round(stage_obj$nb_theta, 4),
+      nb_theta = stage_obj$nb_theta,
+      beta_aadt = stage_obj$beta_aadt,
       n_clusters = stage_obj$n_clusters,
       cluster_rr = stage_obj$cluster_rr,
       bootstrap_capture = b_cap
@@ -334,3 +343,4 @@ dbWithTransaction(con, {
   cat(sprintf("\nPersisted crossing_risk runs: stage1=%s, stage2=%s, stage3=%s, stage4=%s (with %d crossing scores)\n",
               as.character(rid1), as.character(rid2), as.character(rid3), as.character(rid4), nrow(s4$te)))
 })
+dbDisconnect(con)

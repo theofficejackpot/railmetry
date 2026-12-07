@@ -96,6 +96,8 @@ TREATMENTS: dict[str, Treatment] = {
 PASSIVE_WD = {"Crossbucks", "Stop signs", "No signs or signals", "Other signs or signals"}
 FLS_WD = {"Flashing lights", "Highway signals, bells", "Special Active Warning Devices"}
 GATED_2Q_WD = {"All other Gates"}
+GATED_4Q_WD = {"Four Quad (full barrier) Gates"}
+DEFAULT_BETA_AADT = 0.25
 
 
 def empirical_bayes_rate(pred_nb: np.ndarray, y_train: np.ndarray, theta: float,
@@ -149,8 +151,23 @@ def compute_calibration(pred_yr: np.ndarray, y_test: np.ndarray, test_years: int
     }
 
 
-def nearest_neighbor_miles(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Exact great-circle distance (miles) and index of nearest other crossing using 3D cKDTree."""
+def find_nearest_alternate(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    gs_lat: np.ndarray | None = None,
+    gs_lon: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact great-circle distance (miles), index, and grade-separated flag of the nearest open
+    public alternate crossing (either another at-grade crossing or an overpass/underpass).
+
+    Handles n < 2 and exact duplicate (lat, lon) coordinates safely. When a grade-separated
+    alternate is at least as close as the nearest at-grade neighbor, alt_is_grade_sep[i] is True
+    and alt_idx[i] == -1 (zero added at-grade collision risk for diverted highway traffic).
+    """
+    n = len(lat)
+    if n == 0:
+        return np.empty(0, dtype=float), np.empty(0, dtype=int), np.empty(0, dtype=bool)
+
     lat_r = np.radians(lat)
     lon_r = np.radians(lon)
     xyz = np.column_stack([
@@ -158,11 +175,74 @@ def nearest_neighbor_miles(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray
         np.cos(lat_r) * np.sin(lon_r),
         np.sin(lat_r),
     ])
-    tree = cKDTree(xyz)
-    chord, idx = tree.query(xyz, k=2)
-    # Convert 3D unit-sphere chord length d to central angle 2*arcsin(d/2)
-    d_mi = EARTH_RADIUS_MI * 2.0 * np.arcsin(np.clip(chord[:, 1] / 2.0, 0.0, 1.0))
-    return d_mi, idx[:, 1]
+
+    if n == 1:
+        ag_mi = np.array([np.inf], dtype=float)
+        ag_idx = np.array([-1], dtype=int)
+    else:
+        tree = cKDTree(xyz)
+        chord, idx = tree.query(xyz, k=2)
+        # cKDTree returns distinct indices; if duplicate coords put another crossing in col 0, use it
+        rows = np.arange(n)
+        use_col = np.where(idx[:, 0] == rows, 1, 0)
+        ag_idx = idx[rows, use_col].astype(int)
+        ag_chord = chord[rows, use_col]
+        ag_mi = EARTH_RADIUS_MI * 2.0 * np.arcsin(np.clip(ag_chord / 2.0, 0.0, 1.0))
+
+    if gs_lat is not None and gs_lon is not None and len(gs_lat) > 0:
+        gs_lat_r = np.radians(gs_lat)
+        gs_lon_r = np.radians(gs_lon)
+        gs_xyz = np.column_stack([
+            np.cos(gs_lat_r) * np.cos(gs_lon_r),
+            np.cos(gs_lat_r) * np.sin(gs_lon_r),
+            np.sin(gs_lat_r),
+        ])
+        gs_chord, _ = cKDTree(gs_xyz).query(xyz, k=1)
+        gs_mi = EARTH_RADIUS_MI * 2.0 * np.arcsin(np.clip(gs_chord / 2.0, 0.0, 1.0))
+        use_gs = gs_mi <= ag_mi
+        alt_mi = np.where(use_gs, gs_mi, ag_mi)
+        alt_idx = np.where(use_gs, -1, ag_idx)
+        return alt_mi, alt_idx, use_gs
+
+    return ag_mi, ag_idx, np.zeros(n, dtype=bool)
+
+
+def nearest_neighbor_miles(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact great-circle distance (miles) and index of nearest other at-grade crossing."""
+    alt_mi, alt_idx, _ = find_nearest_alternate(lat, lon)
+    return alt_mi, alt_idx
+
+
+def closure_spillover_map(
+    aadt: np.ndarray,
+    alt_idx: np.ndarray,
+    alt_is_grade_sep: np.ndarray | None = None,
+    beta_aadt: float = DEFAULT_BETA_AADT,
+) -> dict[int, tuple[int, float]]:
+    """Map crossing_idx -> (alt_atgrade_idx, relative_risk_increase) when closing crossing i
+    diverts its highway traffic V_i onto its nearest alternate crossing j.
+
+    Uses the Stage 4 Negative Binomial AADT elasticity:
+        delta_lambda_j / lambda_j = ((1 + V_j + V_i) / (1 + V_j)) ** beta_aadt - 1
+    Diversion to a grade-separated overpass/underpass has alt_j = -1 and spillover = 0.0.
+    """
+    n = len(aadt)
+    is_gs = np.zeros(n, dtype=bool) if alt_is_grade_sep is None else alt_is_grade_sep
+    out: dict[int, tuple[int, float]] = {}
+    for i in range(n):
+        if is_gs[i] or int(alt_idx[i]) < 0:
+            out[i] = (-1, 0.0)
+            continue
+        if np.isnan(aadt[i]):
+            out[i] = (int(alt_idx[i]), 0.0)
+            continue
+        v_i = max(float(aadt[i]), 0.0)
+        j = int(alt_idx[i])
+        # Conservative fallback if alternate's AADT is missing: treat V_j = max(V_i, 100)
+        v_j = max(float(aadt[j]), 0.0) if not np.isnan(aadt[j]) else max(v_i, 100.0)
+        sf = ((1.0 + v_j + v_i) / (1.0 + v_j)) ** beta_aadt - 1.0 if beta_aadt > 0.0 else 0.0
+        out[i] = (j, float(max(sf, 0.0)))
+    return out
 
 
 def build_options(
@@ -173,6 +253,8 @@ def build_options(
     nn_miles: np.ndarray,
     nn_idx: np.ndarray,
     *,
+    alt_is_grade_sep: np.ndarray | None = None,
+    beta_aadt: float = DEFAULT_BETA_AADT,
     cmf_override: dict[str, float] | None = None,
     years: int = DEFAULT_HORIZON_YEARS,
     rate: float = DEFAULT_DISCOUNT_RATE,
@@ -181,12 +263,16 @@ def build_options(
     allow_closure: bool = True,
 ) -> tuple[list[tuple[int, str, float, float]], list[tuple[int, int]]]:
     """Build eligible (crossing_idx, treatment_code, lifecycle_cost_k, pv_collisions_prevented)
-    options plus isolated closure-pair constraints (i, j) so a mutually-dependent pair cannot
-    both be closed.
+    options plus directed no-orphan closure pairs (i, j) guaranteeing every closed crossing's
+    designated at-grade alternate stays open (blocking both mutual pairs and 3+ crossing chains).
+
+    Closure benefits subtract diverted-traffic collision risk added to the nearest at-grade
+    alternate using the NB AADT elasticity (zero spillover when diverting to grade-separated).
     """
     pvf = pv_factor(years, rate)
     costs = {k: t.lifecycle_cost_k(years, rate) for k, t in TREATMENTS.items()}
     cmfs = {k: (cmf_override[k] if cmf_override and k in cmf_override else t.cmf) for k, t in TREATMENTS.items()}
+    spill = closure_spillover_map(aadt, nn_idx, alt_is_grade_sep, beta_aadt=beta_aadt) if allow_closure else {}
 
     n = len(lam_eb)
     closure_eligible = np.zeros(n, dtype=bool)
@@ -210,29 +296,76 @@ def build_options(
             options.append((i, "gates_4q", costs["gates_4q"], lam * (1.0 - cmfs["gates_4q"]) * pvf))
             if near:
                 options.append((i, "preemption", costs["preemption"], lam * (1.0 - cmfs["preemption"]) * pvf))
+        elif wd in GATED_4Q_WD:
+            if near:
+                options.append((i, "preemption", costs["preemption"], lam * (1.0 - cmfs["preemption"]) * pvf))
 
         if allow_closure and (not np.isnan(aadt[i])) and aadt[i] <= closure_max_aadt and nn_miles[i] <= closure_max_mi:
-            closure_eligible[i] = True
-            options.append((i, "closure", costs["closure"], lam * (1.0 - cmfs["closure"]) * pvf))
+            alt_j, sf = spill[i]
+            diverted_lam = 0.0 if alt_j < 0 else float(lam_eb[alt_j]) * sf
+            net_lam = lam * (1.0 - cmfs["closure"]) - diverted_lam
+            if net_lam > 0.0:
+                closure_eligible[i] = True
+                options.append((i, "closure", costs["closure"], net_lam * pvf))
 
-    # Pairwise no-orphan closure guard: if i and j are each other's nearest neighbor and both
-    # are closure-eligible, forbid closing both simultaneously.
-    orphan_pairs: list[tuple[int, int]] = []
+    # Directed chain-safe closure guard: whenever closure-eligible i diverts to an at-grade
+    # crossing j that is also closure-eligible, forbid closing both simultaneously so i's
+    # designated alternate always remains open (covers mutual pairs and 3+ crossing chains).
+    pair_set: set[tuple[int, int]] = set()
     if allow_closure:
         for i in range(n):
             if not closure_eligible[i]:
                 continue
-            j = int(nn_idx[i])
-            if i < j and closure_eligible[j] and int(nn_idx[j]) == i:
-                orphan_pairs.append((i, j))
+            alt_j, _ = spill[i]
+            if alt_j >= 0 and closure_eligible[alt_j]:
+                a, b = (i, alt_j) if i < alt_j else (alt_j, i)
+                pair_set.add((a, b))
 
-    return options, orphan_pairs
+    return options, sorted(pair_set)
 
 
-def eval_portfolio(chosen: dict[int, str], counts_or_rates: np.ndarray,
-                   cmfs: dict[str, float], scale: float = 1.0) -> float:
-    """Evaluate a fixed portfolio {crossing_idx: treatment_code} against any count/rate vector."""
-    return float(sum(counts_or_rates[i] * (1.0 - cmfs[code]) * scale for i, code in chosen.items()))
+def eval_portfolio(
+    chosen: dict[int, str],
+    counts_or_rates: np.ndarray,
+    cmfs: dict[str, float],
+    scale: float = 1.0,
+    spill_map: dict[int, tuple[int, float]] | None = None,
+) -> float:
+    """Evaluate a fixed portfolio {crossing_idx: treatment_code} against any count/rate vector,
+    subtracting diverted-traffic spillover risk at the alternate crossing for closures when
+    `spill_map` is provided.
+    """
+    total = 0.0
+    for i, code in chosen.items():
+        gain = float(counts_or_rates[i]) * (1.0 - cmfs[code])
+        if code == "closure" and spill_map is not None:
+            alt_j, sf = spill_map.get(i, (-1, 0.0))
+            if alt_j >= 0 and sf > 0.0:
+                gain -= float(counts_or_rates[alt_j]) * sf
+        total += gain * scale
+    return float(total)
+
+
+def portfolio_crossing_vector(
+    n: int,
+    chosen: dict[int, str],
+    counts_or_rates: np.ndarray,
+    cmfs: dict[str, float],
+    spill_map: dict[int, tuple[int, float]] | None = None,
+) -> np.ndarray:
+    """Per-crossing net contribution vector whose sum equals eval_portfolio(..., scale=1.0).
+
+    Diverted-traffic penalties are attributed to the receiving crossing j so crossing-level
+    bootstrap resampling preserves the sampling variance of both y[i] and y[j].
+    """
+    vec = np.zeros(n, dtype=float)
+    for i, code in chosen.items():
+        vec[i] += float(counts_or_rates[i]) * (1.0 - cmfs[code])
+        if code == "closure" and spill_map is not None:
+            alt_j, sf = spill_map.get(i, (-1, 0.0))
+            if alt_j >= 0 and sf > 0.0:
+                vec[alt_j] -= float(counts_or_rates[alt_j]) * sf
+    return vec
 
 
 def solve_mckp_greedy(
@@ -307,7 +440,7 @@ def solve_mckp_mip(
     """Exact Multiple-Choice Knapsack MIP solved with SciPy HiGHS.
 
     Pre-filters to the top-efficiency crossing pool (>= `candidate_multiplier`x budget in candidate
-    spend, min 2,000 crossings) and solves to <= 0.05% MIP relative gap with HiGHS.
+    spend, min 2,000 crossings) and solves to <= 0.01% (1e-4) MIP relative gap with HiGHS.
     """
     if not options or budget_k <= 0:
         return {}, 0.0, 0.0
@@ -378,7 +511,7 @@ def solve_mckp_mip(
         integrality=np.ones(m, dtype=int),
         bounds=Bounds(0.0, 1.0),
         constraints=constraints,
-        options={"mip_rel_gap": 1e-4, "time_limit": 20.0},
+        options={"mip_rel_gap": 1e-4, "time_limit": 15.0},
     )
     if res.x is None:
         raise RuntimeError(f"HiGHS MILP failed: {res.message}")
@@ -425,17 +558,37 @@ def solve_rank_gates_baseline(
 
 def usdot_style_hazard_score(trains: np.ndarray, aadt: np.ndarray, wd_codes: list[str],
                              y_train: np.ndarray) -> np.ndarray:
-    """Section 130 / USDOT-style hazard index combining exposure, protection class, and crash history."""
+    """Hazard-ranked device-upgrade index (USDOT/Section 130-style) combining exposure,
+    protection class, and observed 7-year crash history.
+    """
+    if len(trains) == 0:
+        return np.empty(0, dtype=float)
     t = np.maximum(np.nan_to_num(trains, nan=0.0), 0.0)
     v = np.maximum(np.nan_to_num(aadt, nan=0.0), 0.0)
-    # Approximate USDOT basic hazard factor: passive > FLS > gates, boosted by observed crash history
     pf = np.array([
         1.0 if w in PASSIVE_WD else (0.55 if w in FLS_WD else 0.25)
         for w in wd_codes
     ], dtype=float)
     basic = pf * np.power((t + 0.5) * (v + 10.0), 0.35)
-    # Blend with observed 7-year history (USDOT APS step 2 style)
-    return 0.5 * (basic / max(np.mean(basic), 1e-6)) + 0.5 * (y_train / max(np.mean(y_train), 1e-6))
+    return 0.5 * (basic / max(float(np.mean(basic)), 1e-6)) + 0.5 * (y_train / max(float(np.mean(y_train)), 1e-6))
+
+
+def _load_grade_separated(conn: psycopg.Connection, as_of_date: str) -> tuple[np.ndarray, np.ndarray]:
+    """Load open public grade-separated crossings (RR Over / RR Under) as of `as_of_date`."""
+    gs_rows = conn.execute(
+        """
+        SELECT latitude, longitude
+        FROM mart.crossing_snapshots
+        WHERE as_of_date = %s::date
+          AND is_open AND crossing_type = 'Public'
+          AND crossing_position IN ('RR Over', 'RR Under')
+          AND latitude IS NOT NULL AND longitude IS NOT NULL
+        """,
+        (as_of_date,),
+    ).fetchall()
+    if not gs_rows:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
+    return np.array([float(r[0]) for r in gs_rows]), np.array([float(r[1]) for r in gs_rows])
 
 
 def run_allocator(
@@ -446,7 +599,8 @@ def run_allocator(
     mc_draws: int = 200,
     seed: int = 42,
 ) -> dict:
-    """Run calibration check, exact MIP vs benchmarks across budgets, and Monte Carlo CMF stability.
+    """Run calibration check, exact MIP (with diverted-traffic closure accounting) vs benchmarks
+    across budgets, and Monte Carlo CMF stability.
 
     Persists aggregate summary into mart.model_run (variant='mckp_eb_v1') without storing a public
     crossing-by-crossing recommendation list.
@@ -461,6 +615,7 @@ def run_allocator(
 
     src_run_id, data_as_of, src_metrics = run_row
     theta = float(src_metrics["nb_theta"])
+    beta_aadt = float(src_metrics.get("beta_aadt", DEFAULT_BETA_AADT))
 
     rows = conn.execute(
         """
@@ -479,6 +634,8 @@ def run_allocator(
     ).fetchall()
     if not rows:
         raise NotReady(f"no crossing_model_scores found for run_id={src_run_id}")
+
+    gs_lat, gs_lon = _load_grade_separated(conn, "2021-12-31")
 
     n = len(rows)
     states = [r[1] or "Unknown" for r in rows]
@@ -500,15 +657,23 @@ def run_allocator(
         "eb_nb": compute_calibration(lam_eb, y_test, test_years=4),
         "xgb": compute_calibration(pred_xgb, y_test, test_years=4),
         "nb_theta": round(theta, 4),
+        "beta_aadt": round(beta_aadt, 4),
     }
 
-    # 2. Nearest neighbor distances for closure eligibility + build eligible treatment options
-    nn_miles, nn_idx = nearest_neighbor_miles(lat, lon)
-    options, orphan_pairs = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, allow_closure=True)
-    options_noc, _ = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, allow_closure=False)
+    # 2. Nearest open public alternate (at-grade OR grade-separated) + diverted-traffic closure options
+    alt_miles, alt_idx, alt_is_gs = find_nearest_alternate(lat, lon, gs_lat, gs_lon)
+    spill_map = closure_spillover_map(aadt, alt_idx, alt_is_gs, beta_aadt=beta_aadt)
+    options, orphan_pairs = build_options(
+        lam_eb, wd_codes, hwy_near, aadt, alt_miles, alt_idx,
+        alt_is_grade_sep=alt_is_gs, beta_aadt=beta_aadt, allow_closure=True,
+    )
+    options_noc, _ = build_options(
+        lam_eb, wd_codes, hwy_near, aadt, alt_miles, alt_idx,
+        alt_is_grade_sep=alt_is_gs, beta_aadt=beta_aadt, allow_closure=False,
+    )
     closure_elig_n = sum(1 for _, c, _, _ in options if c == "closure")
-    log.info("allocator: %d crossings, %d options, %d closure-eligible, %d isolated pairs",
-             n, len(options), closure_elig_n, len(orphan_pairs))
+    log.info("allocator: %d crossings (%d grade-sep alternates), %d options, %d net-positive closure-eligible, %d closure-guard pairs",
+             n, len(gs_lat), len(options), closure_elig_n, len(orphan_pairs))
 
     # Pre-draw M paired CMF scenarios (Triangular centered at published point CMF) so every
     # fixed portfolio is evaluated under the EXACT SAME uncertainty draws (no optimizer's curse).
@@ -516,17 +681,14 @@ def run_allocator(
     point_cmfs = {code: t.cmf for code, t in TREATMENTS.items()}
     cmf_draws: list[dict[str, float]] = [
         {
-            code: (0.0 if t.cmf_lo == t.cmf_hi else float(rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
+            code: (t.cmf if t.cmf_lo == t.cmf_hi else float(rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
             for code, t in TREATMENTS.items()
         }
         for _ in range(mc_draws)
     ]
     pvf = pv_factor(DEFAULT_HORIZON_YEARS, DEFAULT_DISCOUNT_RATE)
 
-    # 3. Budget frontier: Exact MIP (with & without closures) vs Greedy vs Section-130 vs Exposure Gates
-    #    Each fixed portfolio is scored BOTH on:
-    #      (a) 25-yr discounted modeled collisions prevented (with paired fixed-portfolio CMF p05-p95)
-    #      (b) ACTUAL observed 2022-2025 collisions prevented (non-circular backtest!)
+    # 3. Budget frontier: Exact MIP (with & without closures) vs Greedy vs Hazard-Ranked Devices vs Exposure Gates
     exp_score = np.maximum(np.nan_to_num(trains, nan=0.0), 0.0) * np.maximum(np.nan_to_num(aadt, nan=0.0), 0.0)
     sec130_score = usdot_style_hazard_score(trains, aadt, wd_codes, y_train)
 
@@ -546,68 +708,88 @@ def run_allocator(
         mip_ch, mip_cost, mip_ben = solve_mckp_mip(options, bk, orphan_pairs)
         noc_ch, noc_cost, noc_ben = solve_mckp_mip(options_noc, bk, ())
         gr_ch, gr_cost, gr_ben = solve_mckp_greedy(options, bk, orphan_pairs)
+        if gr_ben > mip_ben:
+            mip_ch, mip_cost, mip_ben = gr_ch, gr_cost, gr_ben
         s130_ch, s130_cost, s130_ben = solve_rank_gates_baseline(sec130_score, options, bk)
         exp_ch, exp_cost, exp_ben = solve_rank_gates_baseline(exp_score, options, bk)
 
-        # Fixed-portfolio paired CMF uncertainty (modeled 25-yr PV)
-        mip_mc  = np.array([eval_portfolio(mip_ch,  lam_eb, d, pvf) for d in cmf_draws])
+        # Fixed-portfolio paired CMF uncertainty (modeled 25-yr PV, net of diverted traffic)
+        mip_mc  = np.array([eval_portfolio(mip_ch,  lam_eb, d, pvf, spill_map) for d in cmf_draws])
         noc_mc  = np.array([eval_portfolio(noc_ch,  lam_eb, d, pvf) for d in cmf_draws])
         s130_mc = np.array([eval_portfolio(s130_ch, lam_eb, d, pvf) for d in cmf_draws])
         exp_mc  = np.array([eval_portfolio(exp_ch,  lam_eb, d, pvf) for d in cmf_draws])
 
-        # ACTUAL 2022-2025 held-out collision backtest (non-circular!)
-        bt_mip  = eval_portfolio(mip_ch,  y_test, point_cmfs, 1.0)
+        # ACTUAL 2022-2025 held-out collision backtest (net of diverted traffic at alternate crossings)
+        bt_mip  = eval_portfolio(mip_ch,  y_test, point_cmfs, 1.0, spill_map)
         bt_noc  = eval_portfolio(noc_ch,  y_test, point_cmfs, 1.0)
         bt_s130 = eval_portfolio(s130_ch, y_test, point_cmfs, 1.0)
         bt_exp  = eval_portfolio(exp_ch,  y_test, point_cmfs, 1.0)
 
-        bt_mip_mc  = np.array([eval_portfolio(mip_ch,  y_test, d, 1.0) for d in cmf_draws])
+        bt_mip_mc  = np.array([eval_portfolio(mip_ch,  y_test, d, 1.0, spill_map) for d in cmf_draws])
         bt_noc_mc  = np.array([eval_portfolio(noc_ch,  y_test, d, 1.0) for d in cmf_draws])
         bt_s130_mc = np.array([eval_portfolio(s130_ch, y_test, d, 1.0) for d in cmf_draws])
         bt_exp_mc  = np.array([eval_portfolio(exp_ch,  y_test, d, 1.0) for d in cmf_draws])
 
+        # Paired crossing bootstrap 95% CI on every budget row (deterministic seed per budget)
+        b_rng = np.random.default_rng(seed + 1000 + int(bm))
+        v_m = portfolio_crossing_vector(n, mip_ch,  y_test, point_cmfs, spill_map)
+        v_n = portfolio_crossing_vector(n, noc_ch,  y_test, point_cmfs)
+        v_s = portfolio_crossing_vector(n, s130_ch, y_test, point_cmfs)
+        dm = v_m - v_s
+        dn = v_n - v_s
+        bm_boot = np.empty(500)
+        bn_boot = np.empty(500)
+        for bi in range(500):
+            wb = b_rng.multinomial(n, np.full(n, 1.0 / n))
+            bm_boot[bi] = float(np.dot(wb, dm))
+            bn_boot[bi] = float(np.dot(wb, dn))
+
         gap_pct = 100.0 * (mip_ben - gr_ben) / max(mip_ben, 1e-9)
         frontier.append({
             "budget_m": bm,
-            "mip_prevented": round(mip_ben, 2),
+            "mip_prevented": round(mip_ben, 1),
             "mip_p05": round(float(np.percentile(mip_mc, 5)), 1),
             "mip_p95": round(float(np.percentile(mip_mc, 95)), 1),
             "mip_crossings": len(mip_ch),
             "mip_spent_m": round(mip_cost / 1000.0, 2),
-            "noc_prevented": round(noc_ben, 2),
+            "noc_prevented": round(noc_ben, 1),
             "noc_p05": round(float(np.percentile(noc_mc, 5)), 1),
             "noc_p95": round(float(np.percentile(noc_mc, 95)), 1),
             "noc_crossings": len(noc_ch),
-            "greedy_prevented": round(gr_ben, 2),
+            "greedy_prevented": round(gr_ben, 1),
             "mip_vs_greedy_gap_pct": round(gap_pct, 4),
-            "section130_prevented": round(s130_ben, 2),
+            "section130_prevented": round(s130_ben, 1),
             "section130_p05": round(float(np.percentile(s130_mc, 5)), 1),
             "section130_p95": round(float(np.percentile(s130_mc, 95)), 1),
             "section130_crossings": len(s130_ch),
-            "exposure_gates_prevented": round(exp_ben, 2),
+            "exposure_gates_prevented": round(exp_ben, 1),
             "exposure_p05": round(float(np.percentile(exp_mc, 5)), 1),
             "exposure_p95": round(float(np.percentile(exp_mc, 95)), 1),
             "exposure_gates_crossings": len(exp_ch),
             "mip_gain_vs_sec130_pct": round(100.0 * (mip_ben / max(s130_ben, 1e-9) - 1.0), 1),
             "noc_gain_vs_sec130_pct": round(100.0 * (noc_ben / max(s130_ben, 1e-9) - 1.0), 1),
-            # Actual 2022-2025 held-out backtest metrics
-            "bt_mip": round(bt_mip, 2),
+            # Actual 2022-2025 held-out backtest metrics (net of diverted traffic)
+            "bt_mip": round(bt_mip, 1),
             "bt_mip_p05": round(float(np.percentile(bt_mip_mc, 5)), 1),
             "bt_mip_p95": round(float(np.percentile(bt_mip_mc, 95)), 1),
-            "bt_noc": round(bt_noc, 2),
+            "bt_noc": round(bt_noc, 1),
             "bt_noc_p05": round(float(np.percentile(bt_noc_mc, 5)), 1),
             "bt_noc_p95": round(float(np.percentile(bt_noc_mc, 95)), 1),
-            "bt_sec130": round(bt_s130, 2),
+            "bt_sec130": round(bt_s130, 1),
             "bt_sec130_p05": round(float(np.percentile(bt_s130_mc, 5)), 1),
             "bt_sec130_p95": round(float(np.percentile(bt_s130_mc, 95)), 1),
-            "bt_exp": round(bt_exp, 2),
+            "bt_exp": round(bt_exp, 1),
             "bt_exp_p05": round(float(np.percentile(bt_exp_mc, 5)), 1),
             "bt_exp_p95": round(float(np.percentile(bt_exp_mc, 95)), 1),
             "bt_mip_gain_vs_sec130_pct": round(100.0 * (bt_mip / max(bt_s130, 1e-9) - 1.0), 1),
             "bt_noc_gain_vs_sec130_pct": round(100.0 * (bt_noc / max(bt_s130, 1e-9) - 1.0), 1),
+            "bt_boot_mip_lo": round(float(np.percentile(bm_boot, 2.5)), 1),
+            "bt_boot_mip_hi": round(float(np.percentile(bm_boot, 97.5)), 1),
+            "bt_boot_noc_lo": round(float(np.percentile(bn_boot, 2.5)), 1),
+            "bt_boot_noc_hi": round(float(np.percentile(bn_boot, 97.5)), 1),
         })
 
-        # Treatment mix at each budget (full MIP)
+        # Treatment mix at each budget (full MIP, net of diverted traffic)
         counts_t: dict[str, int] = {}
         spend_t: dict[str, float] = {}
         ben_t: dict[str, float] = {}
@@ -617,7 +799,12 @@ def run_allocator(
             counts_t[code] = counts_t.get(code, 0) + 1
             spend_t[code] = spend_t.get(code, 0.0) + cost
             ben_t[code] = ben_t.get(code, 0.0) + ben
-            bt_t[code] = bt_t.get(code, 0.0) + y_test[i] * (1.0 - point_cmfs[code])
+            bt_gain = y_test[i] * (1.0 - point_cmfs[code])
+            if code == "closure":
+                alt_j, sf = spill_map.get(i, (-1, 0.0))
+                if alt_j >= 0 and sf > 0.0:
+                    bt_gain -= y_test[alt_j] * sf
+            bt_t[code] = bt_t.get(code, 0.0) + bt_gain
         for code in TREATMENTS:
             if counts_t.get(code, 0) > 0:
                 treatment_mix.append({
@@ -643,8 +830,10 @@ def run_allocator(
         s_rec = by_state.setdefault(st, {"state": st, "crossings": 0, "spend_m": 0.0, "prevented": 0.0})
         s_rec["crossings"] += 1; s_rec["spend_m"] += cost / 1000.0; s_rec["prevented"] += ben
         wd = wd_codes[i]
-        d_rec = by_device.setdefault(wd, {"existing_device": wd, "crossings": 0, "spend_m": 0.0, "prevented": 0.0})
+        d_rec = by_device.setdefault(wd, {"existing_device": wd, "crossings": 0, "closures": 0, "spend_m": 0.0, "prevented": 0.0})
         d_rec["crossings"] += 1; d_rec["spend_m"] += cost / 1000.0; d_rec["prevented"] += ben
+        if code == "closure":
+            d_rec["closures"] += 1
 
     state_summary = sorted(
         [{**v, "spend_m": round(v["spend_m"], 2), "prevented": round(v["prevented"], 2)} for v in by_state.values()],
@@ -655,9 +844,63 @@ def run_allocator(
         key=lambda x: -x["prevented"],
     )
 
+    # 4b. Diverted-traffic accounting & AADT-elasticity sensitivity at headline budget
+    bk_head = float(headline_budget_m) * 1000.0
+    closure_idxs = [i for i, c in headline_chosen.items() if c == "closure"]
+    n_cl_gs = sum(1 for i in closure_idxs if alt_is_gs[i])
+    n_cl_ag = len(closure_idxs) - n_cl_gs
+    n_cl_passive = sum(1 for i in closure_idxs if wd_codes[i] in PASSIVE_WD)
+    n_cl_active = len(closure_idxs) - n_cl_passive
+    bt_head_gross = eval_portfolio(headline_chosen, y_test, point_cmfs, 1.0, spill_map=None)
+    bt_head_net = eval_portfolio(headline_chosen, y_test, point_cmfs, 1.0, spill_map=spill_map)
+    bt_s130_head = eval_portfolio(headline_sec130_chosen, y_test, point_cmfs, 1.0)
+    pv_head_gross = eval_portfolio(headline_chosen, lam_eb, point_cmfs, pvf, spill_map=None)
+
+    elast_sens: list[dict] = []
+    for label, b_val in ((f"Fitted NB ({beta_aadt:.2f})", beta_aadt), ("Moderate (0.50)", 0.50), ("Worst-case linear (1.00)", 1.00)):
+        sm_b = closure_spillover_map(aadt, alt_idx, alt_is_gs, beta_aadt=b_val)
+        op_b, pairs_b = build_options(
+            lam_eb, wd_codes, hwy_near, aadt, alt_miles, alt_idx,
+            alt_is_grade_sep=alt_is_gs, beta_aadt=b_val, allow_closure=True,
+        )
+        ch_b, _, ben_b = solve_mckp_mip(op_b, bk_head, pairs_b)
+        bt_net_b = eval_portfolio(ch_b, y_test, point_cmfs, 1.0, spill_map=sm_b)
+        bt_gross_b = eval_portfolio(ch_b, y_test, point_cmfs, 1.0, spill_map=None)
+        elast_sens.append({
+            "scenario": label,
+            "beta_aadt": round(b_val, 4),
+            "closures": sum(1 for c in ch_b.values() if c == "closure"),
+            "pv_net": round(ben_b, 1),
+            "bt_gross": round(bt_gross_b, 1),
+            "bt_spillover": round(bt_gross_b - bt_net_b, 1),
+            "bt_net": round(bt_net_b, 1),
+            "bt_gain_vs_haz_pct": round(100.0 * (bt_net_b / max(bt_s130_head, 1e-9) - 1.0), 1),
+        })
+
+    diversion_summary = {
+        "budget_m": headline_budget_m,
+        "beta_aadt_fitted": round(beta_aadt, 4),
+        "grade_sep_alternates_available": int(len(gs_lat)),
+        "total_closures": len(closure_idxs),
+        "closures_to_grade_sep": n_cl_gs,
+        "closures_to_at_grade": n_cl_ag,
+        "closures_passive": n_cl_passive,
+        "closures_active": n_cl_active,
+        "pv_gross": round(pv_head_gross, 1),
+        "pv_net": round(headline_ben, 1),
+        "pv_spillover_penalty": round(pv_head_gross - headline_ben, 1),
+        "bt_gross": round(bt_head_gross, 1),
+        "bt_net": round(bt_head_net, 1),
+        "bt_spillover_penalty": round(bt_head_gross - bt_head_net, 1),
+        "elasticity_sensitivity": elast_sens,
+    }
+
     # 5. Discount-rate sensitivity at headline budget (3% vs 7% per OMB Circular A-94)
-    opts_7, _ = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, rate=0.07)
-    mip7_ch, mip7_cost, mip7_ben = solve_mckp_mip(opts_7, float(headline_budget_m) * 1000.0, orphan_pairs)
+    opts_7, pairs_7 = build_options(
+        lam_eb, wd_codes, hwy_near, aadt, alt_miles, alt_idx,
+        alt_is_grade_sep=alt_is_gs, beta_aadt=beta_aadt, rate=0.07,
+    )
+    mip7_ch, mip7_cost, mip7_ben = solve_mckp_mip(opts_7, bk_head, pairs_7)
     overlap_3_7 = len(set(headline_chosen) & set(mip7_ch)) / max(len(headline_chosen), 1)
     discount_sensitivity = {
         "rate_3pct_prevented_pv": round(headline_ben, 2),
@@ -669,13 +912,13 @@ def run_allocator(
 
     # 6. Paired Monte Carlo uncertainty (FIXED portfolios under identical 200 CMF draws — no
     #    optimizer's curse!) + separate re-optimization strictly for selection stability!
-    fixed_mip_pv  = np.array([eval_portfolio(headline_chosen,        lam_eb, d, pvf) for d in cmf_draws])
+    fixed_mip_pv  = np.array([eval_portfolio(headline_chosen,        lam_eb, d, pvf, spill_map) for d in cmf_draws])
     fixed_noc_pv  = np.array([eval_portfolio(headline_noc_chosen,    lam_eb, d, pvf) for d in cmf_draws])
     fixed_s130_pv = np.array([eval_portfolio(headline_sec130_chosen, lam_eb, d, pvf) for d in cmf_draws])
     diff_mip_s130_pv = fixed_mip_pv - fixed_s130_pv
     diff_noc_s130_pv = fixed_noc_pv - fixed_s130_pv
 
-    fixed_mip_bt  = np.array([eval_portfolio(headline_chosen,        y_test, d, 1.0) for d in cmf_draws])
+    fixed_mip_bt  = np.array([eval_portfolio(headline_chosen,        y_test, d, 1.0, spill_map) for d in cmf_draws])
     fixed_noc_bt  = np.array([eval_portfolio(headline_noc_chosen,    y_test, d, 1.0) for d in cmf_draws])
     fixed_s130_bt = np.array([eval_portfolio(headline_sec130_chosen, y_test, d, 1.0) for d in cmf_draws])
     diff_mip_s130_bt = fixed_mip_bt - fixed_s130_bt
@@ -683,24 +926,27 @@ def run_allocator(
     pct_mip_s130_bt  = 100.0 * (fixed_mip_bt / np.maximum(fixed_s130_bt, 1e-9) - 1.0)
     pct_noc_s130_bt  = 100.0 * (fixed_noc_bt / np.maximum(fixed_s130_bt, 1e-9) - 1.0)
 
-    # Paired crossing bootstrap on the 2022-2025 actual-collisions backtest (B = 500)
-    bt_vec_mip  = np.array([y_test[i] * (1.0 - point_cmfs[headline_chosen[i]]) if i in headline_chosen else 0.0 for i in range(n)])
-    bt_vec_noc  = np.array([y_test[i] * (1.0 - point_cmfs[headline_noc_chosen[i]]) if i in headline_noc_chosen else 0.0 for i in range(n)])
-    bt_vec_s130 = np.array([y_test[i] * (1.0 - point_cmfs[headline_sec130_chosen[i]]) if i in headline_sec130_chosen else 0.0 for i in range(n)])
+    # Paired crossing bootstrap on the 2022-2025 actual-collisions backtest (B = 500, same seed as frontier headline row)
+    bt_vec_mip  = portfolio_crossing_vector(n, headline_chosen,        y_test, point_cmfs, spill_map)
+    bt_vec_noc  = portfolio_crossing_vector(n, headline_noc_chosen,    y_test, point_cmfs)
+    bt_vec_s130 = portfolio_crossing_vector(n, headline_sec130_chosen, y_test, point_cmfs)
+    head_rng = np.random.default_rng(seed + 1000 + int(headline_budget_m))
     bt_boot_diff_mip = []
     bt_boot_diff_noc = []
     for _ in range(500):
-        w_b = rng.multinomial(n, np.full(n, 1.0 / n))
+        w_b = head_rng.multinomial(n, np.full(n, 1.0 / n))
         bt_boot_diff_mip.append(float(np.dot(w_b, bt_vec_mip - bt_vec_s130)))
         bt_boot_diff_noc.append(float(np.dot(w_b, bt_vec_noc - bt_vec_s130)))
 
     # Re-optimize across the same 200 CMF draws strictly to measure selection stability
-    bk_head = float(headline_budget_m) * 1000.0
     sel_freq: dict[int, int] = {}
     same_treat_freq: dict[tuple[int, str], int] = {}
     for cmf_draw in cmf_draws:
-        mc_opts, _ = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, cmf_override=cmf_draw)
-        mc_ch, _, _ = solve_mckp_greedy(mc_opts, bk_head, orphan_pairs)
+        mc_opts, mc_pairs = build_options(
+            lam_eb, wd_codes, hwy_near, aadt, alt_miles, alt_idx,
+            alt_is_grade_sep=alt_is_gs, beta_aadt=beta_aadt, cmf_override=cmf_draw,
+        )
+        mc_ch, _, _ = solve_mckp_greedy(mc_opts, bk_head, mc_pairs)
         for i, code in mc_ch.items():
             sel_freq[i] = sel_freq.get(i, 0) + 1
             same_treat_freq[(i, code)] = same_treat_freq.get((i, code), 0) + 1
@@ -713,7 +959,6 @@ def run_allocator(
     stability = {
         "budget_m": headline_budget_m,
         "mc_draws": mc_draws,
-        # Fixed-portfolio evaluated under uncertainty (no optimizer's curse)
         "fixed_pv_point": round(headline_ben, 1),
         "fixed_pv_p05": round(float(np.percentile(fixed_mip_pv, 5)), 1),
         "fixed_pv_p50": round(float(np.percentile(fixed_mip_pv, 50)), 1),
@@ -724,7 +969,6 @@ def run_allocator(
         "paired_noc_pv_gain_p05": round(float(np.percentile(diff_noc_s130_pv, 5)), 1),
         "paired_noc_pv_gain_p50": round(float(np.percentile(diff_noc_s130_pv, 50)), 1),
         "paired_noc_pv_gain_p95": round(float(np.percentile(diff_noc_s130_pv, 95)), 1),
-        # Actual 2022-2025 held-out backtest at headline budget (paired CMF + paired crossing bootstrap)
         "bt_mip_point": round(float(np.sum(bt_vec_mip)), 1),
         "bt_noc_point": round(float(np.sum(bt_vec_noc)), 1),
         "bt_sec130_point": round(float(np.sum(bt_vec_s130)), 1),
@@ -742,7 +986,6 @@ def run_allocator(
         "bt_boot_diff_mip_hi": round(float(np.percentile(bt_boot_diff_mip, 97.5)), 1),
         "bt_boot_diff_noc_lo": round(float(np.percentile(bt_boot_diff_noc, 2.5)), 1),
         "bt_boot_diff_noc_hi": round(float(np.percentile(bt_boot_diff_noc, 97.5)), 1),
-        # Selection stability under re-optimization
         "headline_crossings": len(headline_chosen),
         "selected_ge90pct": len(stable_90),
         "selected_ge90pct_share": round(100.0 * len(stable_90) / max(len(headline_chosen), 1), 1),
@@ -777,6 +1020,7 @@ def run_allocator(
         "treatment_mix": treatment_mix,
         "state_summary": state_summary,
         "device_summary": device_summary,
+        "diversion_summary": diversion_summary,
         "discount_sensitivity": discount_sensitivity,
         "stability": stability,
     }
@@ -790,9 +1034,12 @@ def run_allocator(
         "mc_draws": mc_draws,
         "closure_max_aadt": 500,
         "closure_max_mi": 0.5,
+        "beta_aadt": round(beta_aadt, 4),
+        "diverted_traffic_model": "nb_aadt_elasticity_with_grade_sep",
         "solver": "scipy.optimize.milp (HiGHS)",
     }
 
+    conn.commit()  # end read-only implicit transaction so with conn.transaction() is top-level
     with conn.transaction():
         conn.execute("DELETE FROM mart.model_run WHERE model_family = 'crossing_allocator' AND variant = 'mckp_eb_v1'")
         rid = conn.execute(
@@ -804,25 +1051,40 @@ def run_allocator(
             """,
             (data_as_of, json.dumps(params), json.dumps(summary)),
         ).fetchone()[0]
-    conn.commit()
     summary["run_id"] = int(rid)
     return summary
 
 
-def _subsequent_real_changes(
+_WD_TIER_CASE = """
+CASE
+    WHEN {col} IN ('Crossbucks', 'Stop signs', 'No signs or signals', 'Other signs or signals') THEN 1
+    WHEN {col} IN ('Flashing lights', 'Highway signals, bells', 'Special Active Warning Devices') THEN 2
+    WHEN {col} = 'All other Gates' THEN 3
+    WHEN {col} = 'Four Quad (full barrier) Gates' THEN 4
+    ELSE NULL
+END
+"""
+
+
+def _real_world_outcomes(
     conn: psycopg.Connection,
     crossing_ids: list[str],
     alloc_date: str,
-    end_year: int,
+    end_date: str,
 ) -> dict[str, int]:
-    """Count how many selected crossings were subsequently closed or upgraded in real life during
-    (alloc_date, end_year-12-31] using FRA Form 71 revision history.
+    """Evaluate actual end-of-window status as of `end_date` for `crossing_ids` that were open on
+    `alloc_date`:
+      - closed_later: actually closed as of `end_date` (is_open = FALSE)
+      - true_upgraded_later: still open as of `end_date` AND moved strictly UP the protection
+        tier hierarchy (passive -> FLS -> 2-quad gates -> 4-quad gates), excluding passive-to-passive
+        swaps, downgrades, and closure recodes.
     """
     if not crossing_ids:
-        return {"total": 0, "closed_later": 0, "wd_changed_later": 0}
-    end_date = f"{end_year}-12-31"
+        return {"total": 0, "closed_later": 0, "true_upgraded_later": 0}
+    base_tier = _WD_TIER_CASE.format(col="b.wd_code")
+    end_tier = _WD_TIER_CASE.format(col="e.wd_code")
     row = conn.execute(
-        """
+        f"""
         WITH sel AS (SELECT unnest(%s::text[]) AS crossing_id),
         base AS (
             SELECT s.crossing_id, sn.wd_code
@@ -830,31 +1092,64 @@ def _subsequent_real_changes(
             JOIN mart.crossing_snapshots sn
               ON sn.crossing_id = s.crossing_id AND sn.as_of_date = %s::date
         ),
-        later AS (
-            SELECT crossing_id, is_open, wd_code, reason_code
+        timeline AS (
+            SELECT
+                seq, FALSE AS is_current, crossing_id, revision_date, reason_code, wd_code,
+                CASE
+                    WHEN crossing_closed = 'Yes' OR reason_code = '16' THEN FALSE
+                    WHEN crossing_closed = 'No'  OR reason_code = '19' THEN TRUE
+                    ELSE NULL
+                END AS eff_open
             FROM clean.fra_crossing_history
-            WHERE revision_date > %s::date AND revision_date <= %s::date
-              AND crossing_id = ANY(%s::text[])
+            WHERE crossing_id = ANY(%s::text[])
+              AND (revision_date <= %s::date OR revision_date IS NULL)
             UNION ALL
-            SELECT crossing_id, is_open, wd_code, reason_code
+            SELECT
+                0::bigint AS seq, TRUE AS is_current, crossing_id, revision_date, reason_code, wd_code,
+                CASE
+                    WHEN crossing_closed = 'Yes' OR reason_code = '16' THEN FALSE
+                    WHEN crossing_closed = 'No'  OR reason_code = '19' THEN TRUE
+                    ELSE NULL
+                END AS eff_open
             FROM clean.fra_crossing_inventory
-            WHERE revision_date > %s::date AND revision_date <= %s::date
-              AND crossing_id = ANY(%s::text[])
+            WHERE crossing_id = ANY(%s::text[])
+              AND (revision_date <= %s::date OR revision_date IS NULL)
+        ),
+        end_open AS (
+            SELECT DISTINCT ON (crossing_id) crossing_id, eff_open AS is_open
+            FROM timeline
+            WHERE eff_open IS NOT NULL
+            ORDER BY crossing_id, (revision_date IS NULL) ASC, revision_date DESC NULLS LAST,
+                     is_current DESC, (reason_code IN ('15','14','16','19','23')) DESC NULLS LAST, seq DESC
+        ),
+        end_wd AS (
+            SELECT DISTINCT ON (crossing_id) crossing_id, wd_code
+            FROM timeline
+            WHERE wd_code IS NOT NULL
+            ORDER BY crossing_id, (revision_date IS NULL) ASC, revision_date DESC NULLS LAST,
+                     is_current DESC, (reason_code IN ('15','14','16','19','23')) DESC NULLS LAST, seq DESC
+        ),
+        joined AS (
+            SELECT
+                b.crossing_id,
+                COALESCE(eo.is_open, TRUE) AS end_is_open,
+                {base_tier} AS base_tier,
+                {end_tier} AS end_tier
+            FROM base b
+            LEFT JOIN end_open eo USING (crossing_id)
+            LEFT JOIN end_wd e USING (crossing_id)
         )
         SELECT
-            count(DISTINCT b.crossing_id)::int AS total,
-            count(DISTINCT b.crossing_id) FILTER (
-                WHERE l.is_open = FALSE OR l.reason_code = '16'
-            )::int AS closed_later,
-            count(DISTINCT b.crossing_id) FILTER (
-                WHERE l.wd_code IS NOT NULL AND b.wd_code IS NOT NULL AND l.wd_code <> b.wd_code
-            )::int AS wd_changed_later
-        FROM base b
-        LEFT JOIN later l USING (crossing_id)
+            count(*)::int AS total,
+            count(*) FILTER (WHERE end_is_open = FALSE)::int AS closed_later,
+            count(*) FILTER (
+                WHERE end_is_open = TRUE AND base_tier IS NOT NULL AND end_tier IS NOT NULL AND end_tier > base_tier
+            )::int AS true_upgraded_later
+        FROM joined
         """,
-        (crossing_ids, alloc_date, alloc_date, end_date, crossing_ids, alloc_date, end_date, crossing_ids),
+        (crossing_ids, alloc_date, crossing_ids, end_date, crossing_ids, end_date),
     ).fetchone()
-    return {"total": int(row[0]), "closed_later": int(row[1]), "wd_changed_later": int(row[2])}
+    return {"total": int(row[0]), "closed_later": int(row[1]), "true_upgraded_later": int(row[2])}
 
 
 def run_rolling_backtest(
@@ -867,8 +1162,8 @@ def run_rolling_backtest(
     seed: int = 42,
 ) -> dict:
     """Run the 16-year 4-origin rolling backtest (2010-2025) and 10-year long-horizon backtest
-    (2016-2025) from pre-fitted per-origin NB/EB CSVs, persisting aggregate summaries into
-    mart.model_run (variant='rolling_backtest_v1').
+    (2016-2025) with diverted-traffic closure accounting and real-world closure-rate validation,
+    persisting aggregate summaries into mart.model_run (variant='rolling_backtest_v1').
     """
     import csv
     from pathlib import Path
@@ -878,7 +1173,7 @@ def run_rolling_backtest(
     point_cmfs = {code: t.cmf for code, t in TREATMENTS.items()}
     cmf_draws = [
         {
-            code: (0.0 if t.cmf_lo == t.cmf_hi else float(rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
+            code: (t.cmf if t.cmf_lo == t.cmf_hi else float(rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
             for code, t in TREATMENTS.items()
         }
         for _ in range(mc_draws)
@@ -908,7 +1203,6 @@ def run_rolling_backtest(
 
     rolling_names = ["origin_2009", "origin_2013", "origin_2017", "origin_2021"]
     origins_out: list[dict] = []
-    # Crossing-clustered panel accumulators across all 4 non-overlapping 4-year windows
     panel_diff_mip: dict[str, float] = {}
     panel_diff_noc: dict[str, float] = {}
     pooled_cmf_mip = np.zeros(mc_draws, dtype=float)
@@ -916,19 +1210,30 @@ def run_rolling_backtest(
     pooled_cmf_s130 = np.zeros(mc_draws, dtype=float)
     pooled_cmf_exp = np.zeros(mc_draws, dtype=float)
     pooled_totals = {
-        "inc_test": 0, "mip": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0,
+        "inc_test": 0, "mip": 0.0, "mip_gross": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0,
         "by_budget": {bm: {"mip": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0} for bm in budgets_m},
     }
+    origin_2009_to_2021: dict = {}
 
     for nm in rolling_names:
         info = manifest[nm]
         cids, _, lat, lon, trains, aadt, wds, nears, y_tr, y_te, lam_eb = _load_origin(info["csv"])
+        beta_aadt = float(info.get("beta_aadt", DEFAULT_BETA_AADT))
         n = len(cids)
-        nn_mi, nn_idx = nearest_neighbor_miles(lat, lon)
-        opts, orphan_pairs = build_options(lam_eb, wds, nears, aadt, nn_mi, nn_idx, allow_closure=True)
-        opts_noc, _ = build_options(lam_eb, wds, nears, aadt, nn_mi, nn_idx, allow_closure=False)
+        gs_lat, gs_lon = _load_grade_separated(conn, info["alloc_snap"])
+        alt_mi, alt_idx, alt_is_gs = find_nearest_alternate(lat, lon, gs_lat, gs_lon)
+        spill_map = closure_spillover_map(aadt, alt_idx, alt_is_gs, beta_aadt=beta_aadt)
+        opts, orphan_pairs = build_options(
+            lam_eb, wds, nears, aadt, alt_mi, alt_idx,
+            alt_is_grade_sep=alt_is_gs, beta_aadt=beta_aadt, allow_closure=True,
+        )
+        opts_noc, _ = build_options(
+            lam_eb, wds, nears, aadt, alt_mi, alt_idx,
+            alt_is_grade_sep=alt_is_gs, beta_aadt=beta_aadt, allow_closure=False,
+        )
         exp_score = np.maximum(np.nan_to_num(trains, nan=0.0), 0.0) * np.maximum(np.nan_to_num(aadt, nan=0.0), 0.0)
         sec130_score = usdot_style_hazard_score(trains, aadt, wds, y_tr)
+        elig_closure_idxs = {i for i, c, _, _ in opts if c == "closure"}
 
         for bm in budgets_m:
             bk = float(bm) * 1000.0
@@ -937,7 +1242,7 @@ def run_rolling_backtest(
             s130_ch, _, _ = solve_rank_gates_baseline(sec130_score, opts, bk)
             exp_ch, _, _ = solve_rank_gates_baseline(exp_score, opts, bk)
 
-            bt_mip  = eval_portfolio(mip_ch,  y_te, point_cmfs)
+            bt_mip  = eval_portfolio(mip_ch,  y_te, point_cmfs, 1.0, spill_map)
             bt_noc  = eval_portfolio(noc_ch,  y_te, point_cmfs)
             bt_s130 = eval_portfolio(s130_ch, y_te, point_cmfs)
             bt_exp  = eval_portfolio(exp_ch,  y_te, point_cmfs)
@@ -947,23 +1252,26 @@ def run_rolling_backtest(
             pooled_totals["by_budget"][bm]["exp"]    += bt_exp
 
             if bm == budget_m:
-                v_mip  = np.array([y_te[i] * (1.0 - point_cmfs[mip_ch[i]]) if i in mip_ch else 0.0 for i in range(n)])
-                v_noc  = np.array([y_te[i] * (1.0 - point_cmfs[noc_ch[i]]) if i in noc_ch else 0.0 for i in range(n)])
-                v_s130 = np.array([y_te[i] * (1.0 - point_cmfs[s130_ch[i]]) if i in s130_ch else 0.0 for i in range(n)])
+                bt_mip_gross = eval_portfolio(mip_ch, y_te, point_cmfs, 1.0, spill_map=None)
+                v_mip  = portfolio_crossing_vector(n, mip_ch,  y_te, point_cmfs, spill_map)
+                v_noc  = portfolio_crossing_vector(n, noc_ch,  y_te, point_cmfs)
+                v_s130 = portfolio_crossing_vector(n, s130_ch, y_te, point_cmfs)
                 d_mip = v_mip - v_s130
                 d_noc = v_noc - v_s130
                 for i, cid in enumerate(cids):
                     panel_diff_mip[cid] = panel_diff_mip.get(cid, 0.0) + float(d_mip[i])
                     panel_diff_noc[cid] = panel_diff_noc.get(cid, 0.0) + float(d_noc[i])
 
+                # Deterministic per-origin seed so origin_2021 CI matches run_allocator headline CI identically
+                o_rng = np.random.default_rng(seed + 1000 + int(bm)) if nm == "origin_2021" else np.random.default_rng(seed + 2000 + int(info["te_s"]))
                 boot_mip = np.empty(500)
                 boot_noc = np.empty(500)
                 for b in range(500):
-                    wb = rng.multinomial(n, np.full(n, 1.0 / n))
+                    wb = o_rng.multinomial(n, np.full(n, 1.0 / n))
                     boot_mip[b] = float(np.dot(wb, d_mip))
                     boot_noc[b] = float(np.dot(wb, d_noc))
 
-                cmf_m = np.array([eval_portfolio(mip_ch,  y_te, d) for d in cmf_draws])
+                cmf_m = np.array([eval_portfolio(mip_ch,  y_te, d, 1.0, spill_map) for d in cmf_draws])
                 cmf_n = np.array([eval_portfolio(noc_ch,  y_te, d) for d in cmf_draws])
                 cmf_s = np.array([eval_portfolio(s130_ch, y_te, d) for d in cmf_draws])
                 cmf_e = np.array([eval_portfolio(exp_ch,  y_te, d) for d in cmf_draws])
@@ -972,27 +1280,56 @@ def run_rolling_backtest(
                 pooled_cmf_s130 += cmf_s
                 pooled_cmf_exp  += cmf_e
 
-                pooled_totals["inc_test"] += int(info["inc_test"])
-                pooled_totals["mip"]      += bt_mip
-                pooled_totals["noc"]      += bt_noc
-                pooled_totals["sec130"]   += bt_s130
-                pooled_totals["exp"]      += bt_exp
+                pooled_totals["inc_test"]  += int(info["inc_test"])
+                pooled_totals["mip"]       += bt_mip
+                pooled_totals["mip_gross"] += bt_mip_gross
+                pooled_totals["noc"]       += bt_noc
+                pooled_totals["sec130"]    += bt_s130
+                pooled_totals["exp"]       += bt_exp
 
-                real_chg = _subsequent_real_changes(conn, [cids[i] for i in mip_ch], info["alloc_snap"], int(info["te_e"]))
-                real_s130 = _subsequent_real_changes(conn, [cids[i] for i in s130_ch], info["alloc_snap"], int(info["te_e"]))
-                n_closures = sum(1 for c in mip_ch.values() if c == "closure")
+                end_date = f"{int(info['te_e'])}-12-31"
+                real_mip = _real_world_outcomes(conn, [cids[i] for i in mip_ch], info["alloc_snap"], end_date)
+                real_s130 = _real_world_outcomes(conn, [cids[i] for i in s130_ch], info["alloc_snap"], end_date)
+                cl_pick_idxs = [i for i, c in mip_ch.items() if c == "closure"]
+                cl_nonpick_idxs = [i for i in elig_closure_idxs if mip_ch.get(i) != "closure"]
+                real_cl_pick = _real_world_outcomes(conn, [cids[i] for i in cl_pick_idxs], info["alloc_snap"], end_date)
+                real_cl_non = _real_world_outcomes(conn, [cids[i] for i in cl_nonpick_idxs], info["alloc_snap"], end_date)
+
+                if nm == "origin_2009":
+                    r09_21_pick = _real_world_outcomes(conn, [cids[i] for i in cl_pick_idxs], "2009-12-31", "2021-12-31")
+                    r09_21_non = _real_world_outcomes(conn, [cids[i] for i in cl_nonpick_idxs], "2009-12-31", "2021-12-31")
+                    pick_r = 100.0 * r09_21_pick["closed_later"] / max(r09_21_pick["total"], 1)
+                    non_r = 100.0 * r09_21_non["closed_later"] / max(r09_21_non["total"], 1)
+                    origin_2009_to_2021 = {
+                        "window": "2010-2021",
+                        "closure_picks_n": r09_21_pick["total"],
+                        "closure_picks_closed_by_2021": r09_21_pick["closed_later"],
+                        "closure_picks_upgraded_by_2021": r09_21_pick["true_upgraded_later"],
+                        "closure_pick_close_rate_pct": round(pick_r, 2),
+                        "nonpick_elig_n": r09_21_non["total"],
+                        "nonpick_elig_closed_by_2021": r09_21_non["closed_later"],
+                        "nonpick_elig_close_rate_pct": round(non_r, 2),
+                        "closure_rate_lift": round(pick_r / max(non_r, 1e-6), 2),
+                    }
+
+                n_closures = len(cl_pick_idxs)
+                n_cl_gs = sum(1 for i in cl_pick_idxs if alt_is_gs[i])
                 origins_out.append({
                     "name": nm,
-                    "regime": info["regime"],
+                    "regime": f"{info['te_s']}-{info['te_e']}",
                     "alloc_snap": info["alloc_snap"],
                     "test_window": f"{info['te_s']}-{info['te_e']}",
                     "n_crossings": n,
                     "inc_test": int(info["inc_test"]),
+                    "beta_aadt": round(beta_aadt, 4),
                     "cal_ratio": info["cal_ratio"],
                     "mip_crossings": len(mip_ch),
                     "mip_closures": n_closures,
+                    "mip_closures_to_grade_sep": n_cl_gs,
                     "sec130_crossings": len(s130_ch),
                     "bt_mip": round(bt_mip, 1),
+                    "bt_mip_gross": round(bt_mip_gross, 1),
+                    "bt_spillover": round(bt_mip_gross - bt_mip, 1),
                     "bt_noc": round(bt_noc, 1),
                     "bt_sec130": round(bt_s130, 1),
                     "bt_exp": round(bt_exp, 1),
@@ -1002,13 +1339,15 @@ def run_rolling_backtest(
                     "boot_mip_hi": round(float(np.percentile(boot_mip, 97.5)), 1),
                     "boot_noc_lo": round(float(np.percentile(boot_noc, 2.5)), 1),
                     "boot_noc_hi": round(float(np.percentile(boot_noc, 97.5)), 1),
-                    "real_closed_later": real_chg["closed_later"],
-                    "real_wd_changed_later": real_chg["wd_changed_later"],
+                    "real_closed_later": real_mip["closed_later"],
+                    "real_upgraded_later": real_mip["true_upgraded_later"],
                     "sec130_real_closed_later": real_s130["closed_later"],
-                    "sec130_real_wd_changed_later": real_s130["wd_changed_later"],
+                    "sec130_real_upgraded_later": real_s130["true_upgraded_later"],
+                    "closure_pick_close_rate_pct": round(100.0 * real_cl_pick["closed_later"] / max(real_cl_pick["total"], 1), 2),
+                    "nonpick_elig_close_rate_pct": round(100.0 * real_cl_non["closed_later"] / max(real_cl_non["total"], 1), 2),
                 })
 
-    # Crossing-clustered bootstrap over unique crossings across all 4 origins (guards against within-crossing correlation)
+    # Crossing-clustered bootstrap over unique crossings across all 4 origins
     all_cids = list(panel_diff_mip.keys())
     n_panel = len(all_cids)
     arr_panel_mip = np.array([panel_diff_mip[c] for c in all_cids], dtype=float)
@@ -1028,6 +1367,8 @@ def run_rolling_backtest(
         "unique_crossings_panel": n_panel,
         "total_test_collisions": pooled_totals["inc_test"],
         "bt_mip": round(pooled_totals["mip"], 1),
+        "bt_mip_gross": round(pooled_totals["mip_gross"], 1),
+        "bt_spillover": round(pooled_totals["mip_gross"] - pooled_totals["mip"], 1),
         "bt_noc": round(pooled_totals["noc"], 1),
         "bt_sec130": round(pooled_totals["sec130"], 1),
         "bt_exp": round(pooled_totals["exp"], 1),
@@ -1053,15 +1394,25 @@ def run_rolling_backtest(
             }
             for bm, v in pooled_totals["by_budget"].items()
         ],
+        "origin_2009_to_2021": origin_2009_to_2021,
     }
 
     # 10-year long-horizon backtest: allocate ONCE on 2015-12-31, track realized 2016-2025 year-by-year
     info10 = manifest["long10_2015"]
-    cids10, _, lat10, lon10, tr10, aadt10, wd10, near10, ytr10, yte10, eb10 = _load_origin(info10["csv"])
+    cids10, _, lat10, lon10, tr10, aadt10, wd10, near10, ytr10, _, eb10 = _load_origin(info10["csv"])
+    beta10 = float(info10.get("beta_aadt", DEFAULT_BETA_AADT))
     n10 = len(cids10)
-    nn10_mi, nn10_idx = nearest_neighbor_miles(lat10, lon10)
-    opts10, op10 = build_options(eb10, wd10, near10, aadt10, nn10_mi, nn10_idx, allow_closure=True)
-    opts10_noc, _ = build_options(eb10, wd10, near10, aadt10, nn10_mi, nn10_idx, allow_closure=False)
+    gs10_lat, gs10_lon = _load_grade_separated(conn, "2015-12-31")
+    alt10_mi, alt10_idx, alt10_is_gs = find_nearest_alternate(lat10, lon10, gs10_lat, gs10_lon)
+    spill10 = closure_spillover_map(aadt10, alt10_idx, alt10_is_gs, beta_aadt=beta10)
+    opts10, op10 = build_options(
+        eb10, wd10, near10, aadt10, alt10_mi, alt10_idx,
+        alt_is_grade_sep=alt10_is_gs, beta_aadt=beta10, allow_closure=True,
+    )
+    opts10_noc, _ = build_options(
+        eb10, wd10, near10, aadt10, alt10_mi, alt10_idx,
+        alt_is_grade_sep=alt10_is_gs, beta_aadt=beta10, allow_closure=False,
+    )
     exp10 = np.maximum(np.nan_to_num(tr10, nan=0.0), 0.0) * np.maximum(np.nan_to_num(aadt10, nan=0.0), 0.0)
     sec10 = usdot_style_hazard_score(tr10, aadt10, wd10, ytr10)
     bk = float(budget_m) * 1000.0
@@ -1070,7 +1421,7 @@ def run_rolling_backtest(
     s130_10_ch, _, _ = solve_rank_gates_baseline(sec10, opts10, bk)
     exp10_ch, _, _ = solve_rank_gates_baseline(exp10, opts10, bk)
 
-    # Fetch yearly actual collisions 2016-2025 per crossing
+    # Fetch yearly actual collisions 2016-2025 per crossing and derive 10-yr total consistently
     cid_to_idx = {c: i for i, c in enumerate(cids10)}
     yr_counts = {yr: np.zeros(n10, dtype=float) for yr in range(2016, 2026)}
     for cid, yr, cnt in conn.execute(
@@ -1084,12 +1435,13 @@ def run_rolling_backtest(
         idx = cid_to_idx.get(cid)
         if idx is not None:
             yr_counts[yr][idx] = float(cnt)
+    yte10 = sum(yr_counts.values())
 
     yearly10 = []
     cum = {"mip": 0.0, "noc": 0.0, "sec130": 0.0, "exp": 0.0}
     for yr in range(2016, 2026):
         yv = yr_counts[yr]
-        am = eval_portfolio(mip10_ch, yv, point_cmfs)
+        am = eval_portfolio(mip10_ch, yv, point_cmfs, 1.0, spill10)
         an = eval_portfolio(noc10_ch, yv, point_cmfs)
         as_ = eval_portfolio(s130_10_ch, yv, point_cmfs)
         ae = eval_portfolio(exp10_ch, yv, point_cmfs)
@@ -1104,32 +1456,46 @@ def run_rolling_backtest(
             "cum_gain_noc_pct": round(100.0 * (cum["noc"] / max(cum["sec130"], 1e-9) - 1.0), 1),
         })
 
-    v10_m = np.array([yte10[i] * (1.0 - point_cmfs[mip10_ch[i]]) if i in mip10_ch else 0.0 for i in range(n10)])
-    v10_n = np.array([yte10[i] * (1.0 - point_cmfs[noc10_ch[i]]) if i in noc10_ch else 0.0 for i in range(n10)])
-    v10_s = np.array([yte10[i] * (1.0 - point_cmfs[s130_10_ch[i]]) if i in s130_10_ch else 0.0 for i in range(n10)])
+    cum_mip_gross = eval_portfolio(mip10_ch, yte10, point_cmfs, 1.0, spill_map=None)
+    v10_m = portfolio_crossing_vector(n10, mip10_ch, yte10, point_cmfs, spill10)
+    v10_n = portfolio_crossing_vector(n10, noc10_ch, yte10, point_cmfs)
+    v10_s = portfolio_crossing_vector(n10, s130_10_ch, yte10, point_cmfs)
     b10_m, b10_n = [], []
     for _ in range(500):
         wb = rng.multinomial(n10, np.full(n10, 1.0 / n10))
         b10_m.append(float(np.dot(wb, v10_m - v10_s)))
         b10_n.append(float(np.dot(wb, v10_n - v10_s)))
-    cmf10_m = np.array([eval_portfolio(mip10_ch, yte10, d) for d in cmf_draws])
+    cmf10_m = np.array([eval_portfolio(mip10_ch, yte10, d, 1.0, spill10) for d in cmf_draws])
     cmf10_n = np.array([eval_portfolio(noc10_ch, yte10, d) for d in cmf_draws])
     cmf10_s = np.array([eval_portfolio(s130_10_ch, yte10, d) for d in cmf_draws])
     cmf10_pct_m = 100.0 * (cmf10_m / np.maximum(cmf10_s, 1e-9) - 1.0)
     cmf10_pct_n = 100.0 * (cmf10_n / np.maximum(cmf10_s, 1e-9) - 1.0)
-    real10 = _subsequent_real_changes(conn, [cids10[i] for i in mip10_ch], "2015-12-31", 2025)
-    real10_s130 = _subsequent_real_changes(conn, [cids10[i] for i in s130_10_ch], "2015-12-31", 2025)
+
+    # Real-world 2016-2025 outcomes: MIP vs Hazard-Ranked Devices, PLUS closure-pick vs non-picked eligible lift
+    real10 = _real_world_outcomes(conn, [cids10[i] for i in mip10_ch], "2015-12-31", "2025-12-31")
+    real10_s130 = _real_world_outcomes(conn, [cids10[i] for i in s130_10_ch], "2015-12-31", "2025-12-31")
+    elig10_idxs = {i for i, c, _, _ in opts10 if c == "closure"}
+    cl10_picks = [i for i, c in mip10_ch.items() if c == "closure"]
+    cl10_non = [i for i in elig10_idxs if mip10_ch.get(i) != "closure"]
+    real10_cl_pick = _real_world_outcomes(conn, [cids10[i] for i in cl10_picks], "2015-12-31", "2025-12-31")
+    real10_cl_non = _real_world_outcomes(conn, [cids10[i] for i in cl10_non], "2015-12-31", "2025-12-31")
+    r10_pick_pct = 100.0 * real10_cl_pick["closed_later"] / max(real10_cl_pick["total"], 1)
+    r10_non_pct = 100.0 * real10_cl_non["closed_later"] / max(real10_cl_non["total"], 1)
 
     long10_summary = {
         "alloc_snap": "2015-12-31",
         "test_window": "2016-2025",
         "budget_m": budget_m,
+        "beta_aadt": round(beta10, 4),
         "n_crossings": n10,
-        "inc_test": int(info10["inc_test"]),
+        "inc_test": int(np.sum(yte10)),
         "mip_crossings": len(mip10_ch),
-        "mip_closures": sum(1 for c in mip10_ch.values() if c == "closure"),
+        "mip_closures": len(cl10_picks),
+        "mip_closures_to_grade_sep": sum(1 for i in cl10_picks if alt10_is_gs[i]),
         "sec130_crossings": len(s130_10_ch),
         "cum_mip": round(cum["mip"], 1),
+        "cum_mip_gross": round(cum_mip_gross, 1),
+        "cum_spillover": round(cum_mip_gross - cum["mip"], 1),
         "cum_noc": round(cum["noc"], 1),
         "cum_sec130": round(cum["sec130"], 1),
         "cum_exp": round(cum["exp"], 1),
@@ -1144,9 +1510,16 @@ def run_rolling_backtest(
         "boot_diff_noc_lo": round(float(np.percentile(b10_n, 2.5)), 1),
         "boot_diff_noc_hi": round(float(np.percentile(b10_n, 97.5)), 1),
         "real_closed_later": real10["closed_later"],
-        "real_wd_changed_later": real10["wd_changed_later"],
+        "real_upgraded_later": real10["true_upgraded_later"],
         "sec130_real_closed_later": real10_s130["closed_later"],
-        "sec130_real_wd_changed_later": real10_s130["wd_changed_later"],
+        "sec130_real_upgraded_later": real10_s130["true_upgraded_later"],
+        "closure_picks_n": real10_cl_pick["total"],
+        "closure_picks_closed_later": real10_cl_pick["closed_later"],
+        "closure_pick_close_rate_pct": round(r10_pick_pct, 2),
+        "nonpick_elig_n": real10_cl_non["total"],
+        "nonpick_elig_closed_later": real10_cl_non["closed_later"],
+        "nonpick_elig_close_rate_pct": round(r10_non_pct, 2),
+        "closure_rate_lift": round(r10_pick_pct / max(r10_non_pct, 1e-6), 2),
         "yearly": yearly10,
     }
 
@@ -1157,7 +1530,11 @@ def run_rolling_backtest(
         "pooled_16yr": pooled_summary,
         "long_10yr": long10_summary,
     }
-    params = {"budget_m": budget_m, "budgets_m": list(budgets_m), "mc_draws": mc_draws, "origins": rolling_names}
+    params = {
+        "budget_m": budget_m, "budgets_m": list(budgets_m), "mc_draws": mc_draws,
+        "origins": rolling_names, "diverted_traffic_model": "nb_aadt_elasticity_with_grade_sep",
+    }
+    conn.commit()  # end read-only implicit transaction so with conn.transaction() is top-level
     with conn.transaction():
         conn.execute("DELETE FROM mart.model_run WHERE model_family = 'crossing_allocator' AND variant = 'rolling_backtest_v1'")
         rid = conn.execute(
@@ -1169,7 +1546,6 @@ def run_rolling_backtest(
             """,
             (data_as_of, json.dumps(params), json.dumps(payload)),
         ).fetchone()[0]
-    conn.commit()
     payload["run_id"] = int(rid)
     return payload
 

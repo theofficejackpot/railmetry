@@ -65,7 +65,7 @@ if (nrow(ev)) {
 
 ::: {.g-col-12 .g-col-md-6 .landing}
 ### [Capital allocation](capital-allocation.qmd)
-Budget-constrained Multiple-Choice Knapsack MIP pairing HSM Empirical Bayes crossing risk with FHWA CMFs and 25-year lifecycle costs—compared against Section 130 / USDOT-style hazard ranking.
+Budget-constrained Multiple-Choice Knapsack MIP pairing HSM Empirical Bayes crossing risk with FHWA CMFs, diverted-traffic closure accounting, and 16-year rolling backtests compared against hazard-ranked device upgrades.
 :::
 
 ::: {.g-col-12 .g-col-md-6 .landing}

@@ -139,17 +139,21 @@ def sync(
                 gz.write(chunk)
                 sent_raw += len(chunk)
             gz.write(post_sql.encode("utf-8"))
-        ssh_proc.stdin.close()
     except BrokenPipeError:
         pass
+    finally:
+        # Close both pipe ends before waiting so pg_dump cannot deadlock on a full pipe if ssh exits early.
+        dump_proc.stdout.close()
+        ssh_proc.stdin.close()
 
     rc_dump = dump_proc.wait()
     rc_ssh = ssh_proc.wait()
 
-    if rc_dump != 0:
-        raise RuntimeError(f"pg_dump failed (exit {rc_dump})")
+    # Check remote psql before pg_dump so a remote failure isn't masked by local SIGPIPE (-13).
     if rc_ssh != 0:
         raise RuntimeError(f"remote psql failed (exit {rc_ssh})")
+    if rc_dump != 0:
+        raise RuntimeError(f"pg_dump failed (exit {rc_dump})")
 
     print(f"Synced {sent_raw / (1024 * 1024):.1f} MiB uncompressed SQL atomically to {remote_host}/{remote_db}.")
 

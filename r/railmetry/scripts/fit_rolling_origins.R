@@ -12,23 +12,25 @@ suppressPackageStartupMessages({
 })
 
 args <- commandArgs(trailingOnly = TRUE)
-out_dir <- if (length(args) >= 1) args[1] else tempdir()
+if (length(args) < 1 || !nzchar(args[1])) {
+  stop("Usage: Rscript fit_rolling_origins.R <output_dir>")
+}
+out_dir <- args[1]
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 con <- rk_connect()
-on.exit(dbDisconnect(con), add = TRUE)
 
 origins <- list(
   list(name = "origin_2009", train_snap = "2002-12-31", tr_s = 2003L, tr_e = 2009L,
-       alloc_snap = "2009-12-31", te_s = 2010L, te_e = 2013L, regime = "2010-2013 (post-GFC recovery)"),
+       alloc_snap = "2009-12-31", te_s = 2010L, te_e = 2013L, regime = "2010-2013"),
   list(name = "origin_2013", train_snap = "2006-12-31", tr_s = 2007L, tr_e = 2013L,
-       alloc_snap = "2013-12-31", te_s = 2014L, te_e = 2017L, regime = "2014-2017 (pre-PSR / crude peak)"),
+       alloc_snap = "2013-12-31", te_s = 2014L, te_e = 2017L, regime = "2014-2017"),
   list(name = "origin_2017", train_snap = "2010-12-31", tr_s = 2011L, tr_e = 2017L,
-       alloc_snap = "2017-12-31", te_s = 2018L, te_e = 2021L, regime = "2018-2021 (PSR + 2020 COVID)"),
+       alloc_snap = "2017-12-31", te_s = 2018L, te_e = 2021L, regime = "2018-2021"),
   list(name = "origin_2021", train_snap = "2014-12-31", tr_s = 2015L, tr_e = 2021L,
-       alloc_snap = "2021-12-31", te_s = 2022L, te_e = 2025L, regime = "2022-2025 (post-COVID)"),
+       alloc_snap = "2021-12-31", te_s = 2022L, te_e = 2025L, regime = "2022-2025"),
   list(name = "long10_2015", train_snap = "2008-12-31", tr_s = 2009L, tr_e = 2015L,
-       alloc_snap = "2015-12-31", te_s = 2016L, te_e = 2025L, regime = "2016-2025 (10-year horizon)")
+       alloc_snap = "2015-12-31", te_s = 2016L, te_e = 2025L, regime = "2016-2025 (10-year)")
 )
 
 pull_snap <- function(as_of, y_start, y_end) {
@@ -91,6 +93,12 @@ for (o in origins) {
   n_te_yrs <- o$te_e - o$te_s + 1L
   tr_raw <- pull_snap(o$train_snap, o$tr_s, o$tr_e)
   te_raw <- pull_snap(o$alloc_snap, o$te_s, o$te_e)
+  if (nrow(tr_raw) == 0L || nrow(te_raw) == 0L) {
+    stop(sprintf(
+      "Missing crossing snapshot for %s (train=%s: %d rows, alloc=%s: %d rows). Run: railmetry build-crossing-snapshots --all-origins",
+      o$name, o$train_snap, nrow(tr_raw), o$alloc_snap, nrow(te_raw)
+    ))
+  }
   # Training crash history at each allocation-cutoff crossing (for HSM EB shrinkage & Section 130)
   tr_hist <- dbGetQuery(con, sprintf("
     SELECT crossing_id, count(*)::int AS y_hist
@@ -115,7 +123,9 @@ for (o in origins) {
   nb <- glm.nb(f, data = tr, control = glm.control(maxit = 100))
   te1 <- te; te1$years <- 1
   pred_nb <- as.numeric(predict(nb, te1, type = "response"))
-  theta <- nb$theta
+  theta <- as.numeric(nb$theta)
+  beta_aadt <- unname(coef(nb)["log_aadt"])
+  beta_aadt <- if (is.na(beta_aadt)) 0.25 else as.numeric(beta_aadt)
   w_eb <- 1 / (1 + (n_tr_yrs * pred_nb) / theta)
   pred_eb <- w_eb * pred_nb + (1 - w_eb) * (te_raw$y_hist / n_tr_yrs)
 
@@ -138,12 +148,14 @@ for (o in origins) {
   write.csv(out_df, csv_path, row.names = FALSE)
 
   cal_ratio <- sum(n_te_yrs * pred_eb) / max(sum(te_raw$y), 1)
-  cat(sprintf("  %-12s | train=%s (%d-%d, n=%d) | alloc=%s (n=%d) | test=%d-%d (inc=%d) | theta=%.2f | cal=%.3f\n",
+  cat(sprintf("  %-12s | train=%s (%d-%d, n=%d) | alloc=%s (n=%d) | test=%d-%d (inc=%d) | theta=%.3f | beta_aadt=%.3f | cal=%.3f\n",
               o$name, o$train_snap, o$tr_s, o$tr_e, nrow(tr_raw), o$alloc_snap, nrow(te_raw),
-              o$te_s, o$te_e, sum(te_raw$y), theta, cal_ratio))
+              o$te_s, o$te_e, sum(te_raw$y), theta, beta_aadt, cal_ratio))
   meta[[o$name]] <- c(o, list(n_train = nrow(tr_raw), n_alloc = nrow(te_raw),
                               inc_train = sum(tr_raw$y), inc_test = sum(te_raw$y),
-                              nb_theta = round(theta, 4), cal_ratio = round(cal_ratio, 3),
+                              nb_theta = theta, beta_aadt = beta_aadt,
+                              cal_ratio = round(cal_ratio, 3),
                               csv = csv_path))
 }
 writeLines(toJSON(meta, auto_unbox = TRUE, pretty = TRUE), file.path(out_dir, "manifest.json"))
+dbDisconnect(con)

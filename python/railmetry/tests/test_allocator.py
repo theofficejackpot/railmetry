@@ -31,10 +31,11 @@ def test_objective_uses_one_minus_cmf_and_respects_multiple_choice_and_orphan_pa
     opts, pairs = allocator.build_options(lam, wd, near, aadt, nn_mi, nn_idx)
     assert pairs == [(0, 1)]
 
-    # Verify (1 - CMF) ordering: closure (CMF=0 -> 100%) > gates_passive (CMF=0.22 -> 78%) > fls (CMF=0.50 -> 50%)
+    # Verify (1 - CMF) ordering and diverted-traffic spillover subtraction on at-grade diversion
     ben_0 = {c: b for i, c, _, b in opts if i == 0}
+    expected_spill = ((1.0 + 200.0 + 200.0) / (1.0 + 200.0)) ** allocator.DEFAULT_BETA_AADT - 1.0
     assert ben_0["closure"] > ben_0["gates_passive"] > ben_0["fls"]
-    assert ben_0["closure"] == pytest.approx(0.5 * 1.0 * allocator.pv_factor())
+    assert ben_0["closure"] == pytest.approx((0.5 - 0.5 * expected_spill) * allocator.pv_factor())
     assert ben_0["gates_passive"] == pytest.approx(0.5 * 0.78 * allocator.pv_factor())
 
     # With $250K budget: could afford both closures ($100K each), MUST close at most one due to orphan guard!
@@ -107,3 +108,70 @@ def test_no_closure_ablation_and_eval_portfolio():
     chosen = {0: "gates_passive", 1: "fls"}
     # 3*(1-0.22) + 2*(1-0.50) = 2.34 + 1.00 = 3.34
     assert allocator.eval_portfolio(chosen, y_actual, cmfs) == pytest.approx(3.34)
+
+
+def test_diverted_traffic_grade_sep_zero_penalty_and_net_negative_rejection():
+    # Crossing 0 (low risk 0.05) next to high-risk crossing 1 (2.0) at 0.2 mi -> closing 0 adds >0.05 risk to 1!
+    # Crossing 2 (risk 0.5) next to a grade-separated overpass at 0.1 mi -> zero spillover penalty!
+    lat = np.array([41.000, 41.0029, 42.000])
+    lon = np.array([-87.000, -87.000, -87.000])
+    gs_lat = np.array([42.0014])  # ~0.1 mi from crossing 2
+    gs_lon = np.array([-87.000])
+
+    alt_mi, alt_idx, alt_is_gs = allocator.find_nearest_alternate(lat, lon, gs_lat, gs_lon)
+    assert not alt_is_gs[0] and alt_idx[0] == 1
+    assert alt_is_gs[2] and alt_idx[2] == -1 and alt_mi[2] < 0.2
+
+    lam = np.array([0.05, 2.0, 0.5])
+    wd = ["Crossbucks", "Crossbucks", "Four Quad (full barrier) Gates"]
+    near = ["No", "No", "Yes"]
+    aadt = np.array([300.0, 300.0, 200.0])
+
+    opts, _ = allocator.build_options(
+        lam, wd, near, aadt, alt_mi, alt_idx, alt_is_grade_sep=alt_is_gs, beta_aadt=0.25,
+    )
+    opt_map = {(i, c): b for i, c, _, b in opts}
+    # Closing crossing 0 diverts 300 cars onto crossing 1 (lam=2.0): spillover ~ 2.0 * (2^0.25 - 1) ~ 0.378 > 0.05 -> rejected!
+    assert (0, "closure") not in opt_map
+    # Crossing 2 diverts to overpass -> exact 100% benefit with zero penalty, AND 4-quad near hwy gets preemption
+    assert opt_map[(2, "closure")] == pytest.approx(0.5 * allocator.pv_factor())
+    assert (2, "preemption") in opt_map
+
+    # Verify eval_portfolio and portfolio_crossing_vector match exactly with spill_map
+    spill = allocator.closure_spillover_map(aadt, alt_idx, alt_is_gs, beta_aadt=0.25)
+    y_te = np.array([1.0, 4.0, 3.0])
+    chosen = {1: "closure", 2: "closure"}
+    cmfs = {"closure": 0.0}
+    ev = allocator.eval_portfolio(chosen, y_te, cmfs, 1.0, spill_map=spill)
+    vec = allocator.portfolio_crossing_vector(3, chosen, y_te, cmfs, spill_map=spill)
+    assert float(np.sum(vec)) == pytest.approx(ev)
+    assert ev < 4.0 + 3.0  # crossing 1's spillover onto crossing 0 reduced net prevented
+
+
+def test_directed_chain_closure_guard_and_edge_cases():
+    # 3-crossing chain: A(0) --0.4mi-- B(1) --0.25mi-- C(2):
+    # A's nearest is B, B's nearest is C, C's nearest is B. Guard must block (0,1) AND (1,2)!
+    lat = np.array([41.0000, 41.0058, 41.0094])
+    lon = np.array([-87.0, -87.0, -87.0])
+    alt_mi, alt_idx, alt_is_gs = allocator.find_nearest_alternate(lat, lon)
+    assert list(alt_idx) == [1, 2, 1]
+    lam = np.array([0.8, 0.9, 0.4])
+    opts, pairs = allocator.build_options(
+        lam, ["Crossbucks"] * 3, ["No"] * 3, np.array([200.0] * 3), alt_mi, alt_idx, alt_is_grade_sep=alt_is_gs,
+    )
+    assert (0, 1) in pairs and (1, 2) in pairs
+    mip_ch, _, _ = allocator.solve_mckp_mip(opts, 300.0, pairs)
+    # Cannot close both A and B, nor both B and C
+    assert not (mip_ch.get(0) == "closure" and mip_ch.get(1) == "closure")
+    assert not (mip_ch.get(1) == "closure" and mip_ch.get(2) == "closure")
+
+    # Duplicate coordinates must not return self-index; n < 2 and budget_k == 0 must not crash
+    d_mi, d_idx, _ = allocator.find_nearest_alternate(np.array([41.0, 41.0]), np.array([-87.0, -87.0]))
+    assert d_idx[0] == 1 and d_idx[1] == 0 and d_mi[0] == pytest.approx(0.0)
+    m1, i1, g1 = allocator.find_nearest_alternate(np.array([41.0]), np.array([-87.0]))
+    assert np.isinf(m1[0]) and i1[0] == -1 and not g1[0]
+    assert allocator.usdot_style_hazard_score(np.array([]), np.array([]), [], np.array([])).size == 0
+    assert allocator.solve_mckp_mip(opts, 0.0, pairs) == ({}, 0.0, 0.0)
+    # Hazard-ranked gates baseline selects highest-ranked eligible crossing within budget
+    ch_b, cost_b, _ = allocator.solve_rank_gates_baseline(np.array([1.0, 5.0, 2.0]), opts, 600.0)
+    assert ch_b == {1: "gates_passive"} and cost_b <= 600.0 + 1e-6

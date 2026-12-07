@@ -224,7 +224,7 @@ def print_status(migrations: list[Path], targets: list[Target]) -> None:
             states[t.label] = {}
 
     headers = ["Migration", *[t.label for t in targets]]
-    widths = [max(len(headers[0]), *(len(p.name) for p in migrations))]
+    widths = [max([len(headers[0]), *(len(p.name) for p in migrations)])]
     for t in targets:
         widths.append(max(len(t.label), 20))
 

@@ -12,12 +12,14 @@ spec.loader.exec_module(mod)
 
 
 def _fresh_db():
+    import os
     import uuid
     name = f"railmetry_mig_{uuid.uuid4().hex[:8]}"
-    admin = "postgresql:///postgres"
+    admin = os.environ.get("RAILMETRY_TEST_ADMIN_DSN", "postgresql:///postgres")
+    dsn = admin.rsplit("/", 1)[0] + f"/{name}"
     with psycopg.connect(admin, autocommit=True) as a:
         a.execute(f'CREATE DATABASE "{name}"')
-    return name, f"postgresql:///{name}", admin
+    return name, dsn, admin
 
 
 def test_migrate_idempotent_dry_run_and_checksum_drift(tmp_path):
