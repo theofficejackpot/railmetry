@@ -44,3 +44,26 @@ rk_pulse <- function(df, k = 3.5, h = 8) {
   attr(history, "interpolated_weeks") <- n_missing
   list(history = history, forecast = forecast)
 }
+
+#' Latest reported value per series and the value reported about a year earlier
+#'
+#' Uses only reported rows (no interpolation). Reporting weeks can drift by a day or so, so the
+#' year-ago row may be up to `tol` days from 52 weeks before the latest one; otherwise NA.
+#'
+#' @param df data frame with `railroad_mark`, `measure`, `period_start` (Date) and `value`
+#' @return one row per series: railroad_mark, measure, week, now, year_ago
+#' @export
+rk_latest <- function(df, tol = 3) {
+  df <- df[!is.na(df$value), ]
+  out <- lapply(split(df, list(df$railroad_mark, df$measure), drop = TRUE), function(g) {
+    i <- which.max(g$period_start)
+    gap <- abs(as.numeric(g$period_start - (g$period_start[i] - 364)))
+    j <- which.min(gap)
+    data.frame(railroad_mark = g$railroad_mark[i], measure = g$measure[i],
+               week = g$period_start[i], now = g$value[i],
+               year_ago = if (gap[j] <= tol) g$value[j] else NA_real_)
+  })
+  out <- do.call(rbind, out)
+  rownames(out) <- NULL
+  out
+}

@@ -12,16 +12,19 @@ linkage works.
 library(railkit); library(dplyr); library(ggplot2)
 con <- rk_connect()
 ev <- DBI::dbGetQuery(con, "SELECT * FROM mart.fars_fra_eval ORDER BY threshold")
+# Joins (not per-row EXISTS) so the 250K raw Form 57 rows are scanned once.
 dq <- DBI::dbGetQuery(con, "
   WITH lab AS (SELECT year, st_case, crash_date, rail_crossing_id FROM clean.fars_crashes
-               WHERE rail_crossing_id IS NOT NULL AND year BETWEEN 2020 AND 2024)
-  SELECT count(*)::int AS labelled,
-    (count(*) FILTER (WHERE EXISTS (SELECT 1 FROM raw.fra_crossing_incidents r
-        WHERE r.payload->>'gradecrossingid' = lab.rail_crossing_id
-          AND abs(public.try_date(r.payload->>'date') - lab.crash_date) <= 1)))::int AS has_any_fra,
-    (count(*) FILTER (WHERE EXISTS (SELECT 1 FROM mart.fra_fatal_crossing_incidents i
-        WHERE i.crossing_id = lab.rail_crossing_id AND abs(i.incident_date - lab.crash_date) <= 1)))::int AS has_fatal_fra
-  FROM lab")
+               WHERE rail_crossing_id IS NOT NULL AND year BETWEEN 2020 AND 2024),
+  any_fra AS (SELECT DISTINCT lab.year, lab.st_case FROM lab
+               JOIN raw.fra_crossing_incidents r ON r.payload->>'gradecrossingid' = lab.rail_crossing_id
+              WHERE abs(public.try_date(r.payload->>'date') - lab.crash_date) <= 1),
+  fatal_fra AS (SELECT DISTINCT lab.year, lab.st_case FROM lab
+               JOIN mart.fra_fatal_crossing_incidents i ON i.crossing_id = lab.rail_crossing_id
+              WHERE abs(i.incident_date - lab.crash_date) <= 1)
+  SELECT (SELECT count(*) FROM lab)::int AS labelled,
+         (SELECT count(*) FROM any_fra)::int AS has_any_fra,
+         (SELECT count(*) FROM fatal_fra)::int AS has_fatal_fra")
 unl <- DBI::dbGetQuery(con, "
   SELECT l.year, f.crash_date, f.state_name, f.city, round(l.dist_km::numeric,2) AS dist_km,
          round(l.score::numeric,1) AS score, l.reportkey, f.fatals
@@ -30,6 +33,15 @@ unl <- DBI::dbGetQuery(con, "
 tot <- DBI::dbGetQuery(con, "SELECT count(*)::int AS n, count(*) FILTER (WHERE NOT id_confirmed)::int AS unl FROM mart.fars_fra_links")
 DBI::dbDisconnect(con)
 e0 <- ev[ev$threshold == 0, ]
+```
+
+```{r}
+#| results: asis
+if (nrow(e0) == 0) {
+  cat("**No linkage results yet.** The study runs with each data refresh once enough FARS and",
+      "FRA crossing records are loaded.")
+  knitr::knit_exit()
+}
 ```
 
 ## The trick: a labelled truth set

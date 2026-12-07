@@ -31,3 +31,13 @@ test_that("missing weeks are interpolated, not dropped", {
 test_that("too-short series is rejected", {
   expect_error(rk_pulse(make_series(n = 60)))
 })
+
+test_that("latest vs year ago uses only reported rows", {
+  wk <- as.Date("2026-01-03") - 7 * c(0, 52, 0, 53, 51)
+  df <- data.frame(railroad_mark = c("A", "A", "B", "B", "B"), measure = "speed",
+                   period_start = wk + c(0, 1, 0, 0, 0), value = c(20, 18, 30, 29, 28))
+  out <- rk_latest(df)
+  expect_equal(out$year_ago[out$railroad_mark == "A"], 18)    # one day of drift is fine
+  expect_true(is.na(out$year_ago[out$railroad_mark == "B"]))  # that week was not reported
+  expect_equal(out$now, c(20, 30))
+})

@@ -137,3 +137,34 @@ def load_pairs(conn, y0: int, y1: int, box_deg: float = 0.1) -> list[Pair]:
     cols = [c.name for c in cur.description]
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     return [r for r in rows if r["dist_km"] <= 5.0]
+
+
+def run(conn, train_end: int = 2019, threshold: float = 0.0, report=print) -> int:
+    """Fit, evaluate and write the links and evaluation tables. Returns the number of links.
+
+    Raises ValueError, leaving the tables untouched, when there is not enough ID-labelled data
+    to fit the weights or to evaluate them on later years.
+    """
+    pairs = load_pairs(conn, 2015, 2026)
+    train = [p for p in pairs if p["year"] <= train_end]
+    test = [p for p in pairs if p["year"] > train_end]
+    model = fit(train)
+    if not any(is_true_match(p) for p in test):
+        raise ValueError(f"no labelled crashes after {train_end} to evaluate on")
+    report(f"weights fit on {model.n_match} true pairs / {model.n_nonmatch} non-matches "
+           f"(<= {train_end}); evaluating on {train_end + 1}+")
+    conn.execute("TRUNCATE mart.fars_fra_eval")
+    for t in (-4, -2, -1, 0, 0.5):
+        e = evaluate(test, model, t)
+        report(e)
+        conn.execute("INSERT INTO mart.fars_fra_eval VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                     (t, e["labelled_crashes"], e["linked"], e["correct"],
+                      None if e["precision"] != e["precision"] else e["precision"], e["recall"],
+                      train_end, model.n_match, model.n_nonmatch))
+    links = assign(pairs, model, threshold)
+    conn.execute("TRUNCATE mart.fars_fra_links")
+    for (yr, case), v in links.items():
+        conn.execute("INSERT INTO mart.fars_fra_links VALUES (%s,%s,%s,%s,%s,%s)",
+                     (yr, case, v["reportkey"], v["score"], v["dist_km"], is_true_match(v)))
+    conn.commit()
+    return len(links)

@@ -68,3 +68,15 @@ def test_fit_refuses_when_no_labelled_pairs():
     unlabelled = [pair(None, "A", 0.1, 14, dt.time(14, 0), key=f"U{i}", case=i) for i in range(50)]
     with pytest.raises(ValueError, match="labelled"):
         L.fit(unlabelled)
+
+
+def test_refresh_skips_linkage_without_labelled_data(conn, monkeypatch, capsys):
+    """An empty or partial database must not turn a good refresh into a failure."""
+    import pytest
+    from railkit import cli
+    monkeypatch.setenv("RAILKIT_DSN", f"postgresql:///{conn.info.dbname}")
+    monkeypatch.setattr(cli, "DEFAULT", [])
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["refresh"])
+    assert exit_.value.code == 0
+    assert "SKIPPED  linkage" in capsys.readouterr().out

@@ -27,14 +27,20 @@ hist <- stb |>
   lapply(function(g) cbind(g[1, c("railroad_mark", "measure")], rk_pulse(g)$history)) |>
   bind_rows()
 through <- max(hist$period_start)
-n_anom <- sum(hist$anomaly & hist$period_start > through - 91)
+# A railroad with unusual speed and dwell in the same week counts once.
+n_anom <- hist |> filter(anomaly, period_start > through - 91) |>
+  distinct(railroad_mark, period_start) |> nrow()
 
 train <- 2015:2021; test <- 2022:2025
 d <- rk_crossing_frame(panel, train, test)
 m <- rk_fit_crossing_models(d)
 pred <- rk_predict_crossings(m, d)
 ev <- rk_evaluate(pred, d)
-cap10 <- ev$capture |> filter(top == 0.10, model == "xgb") |> pull(capture)
+# Same selection as the Crossing Risk page: the model capturing most incidents in the top 10%.
+c10 <- ev$capture |> filter(top == 0.10) |> select(model, capture) |> tibble::deframe()
+best <- c("pois", "nb", "xgb")[which.max(c10[c("pois", "nb", "xgb")])]
+best_name <- c(pois = "Poisson", nb = "Negative binomial", xgb = "XGBoost")[[best]]
+linkage_recall <- if (nrow(e0) == 1 && !is.na(e0$recall)) paste0(round(100 * e0$recall), "%") else "n/a"
 fmt <- function(x) format(x, big.mark = ",")
 ```
 
@@ -52,16 +58,16 @@ list(value = fmt(n_acc), icon = "database", color = "primary")
 list(value = n_anom, icon = "activity", color = "warning")
 ```
 
-```{r}
-#| content: valuebox
-#| title: "Held-out incidents in top 10% of ranked crossings"
-list(value = paste0(round(100 * cap10), "%"), icon = "geo-alt", color = "danger")
-```
+::: {.valuebox icon="geo-alt" color="danger"}
+Caught in top 10%, `r best_name` (exposure only: `r round(100 * c10[["exposure_only"]])`%)
+
+`r paste0(round(100 * c10[[best]]), "%")`
+:::
 
 ```{r}
 #| content: valuebox
 #| title: "FARS-FRA linkage recall (see linkage page for precision)"
-list(value = paste0(round(100 * e0$recall), "%"), icon = "link-45deg", color = "success")
+list(value = linkage_recall, icon = "link-45deg", color = "success")
 ```
 
 ## Row {height="380px"}
@@ -97,12 +103,7 @@ trend("average_terminal_dwell_time", "hours")
 
 ```{r}
 #| title: "Latest reported week by railroad"
-latest <- hist |>
-  group_by(railroad_mark, measure) |> arrange(period_start, .by_group = TRUE) |>
-  summarise(week = last(period_start), now = last(value),
-            year_ago = value[which.min(abs(as.numeric(period_start - (last(period_start) - 364))))],
-            .groups = "drop")
-latest |>
+rk_latest(stb) |>
   transmute(Railroad = railroad_mark,
             Measure = recode(measure, average_train_speed = "Speed (mph)",
                              average_terminal_dwell_time = "Dwell (hours)"),
@@ -116,11 +117,12 @@ latest |>
 #| fig-width: 7
 #| fig-height: 4
 usa <- map_data("state")
-t400 <- d |> mutate(score = pred$xgb) |> arrange(desc(score)) |> head(400)
+t400 <- d |> mutate(score = pred[[best]]) |> arrange(desc(score)) |> head(400)
 ggplot() +
   geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey95", colour = "grey75", linewidth = .2) +
   geom_point(data = t400, aes(longitude, latitude, size = score), alpha = .5, colour = "firebrick") +
-  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + theme_void() + theme(legend.position = "none")
+  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + labs(caption = paste("Ranked by", best_name)) +
+  theme_void() + theme(legend.position = "none")
 ```
 
 ## Row {height="440px"}

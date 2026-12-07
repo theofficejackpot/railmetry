@@ -2,7 +2,7 @@ import argparse
 import logging
 import sys
 
-from railkit import check_sources, db
+from railkit import check_sources, db, linkage
 from railkit.sources import DEFAULT, REGISTRY
 
 
@@ -42,33 +42,23 @@ def main(argv=None) -> None:
                     failed += 1
                     print(f"FAILED   {n}: {type(e).__name__}: {e}")
             db.refresh_marts(conn)
+            # The linkage study derives from the marts, so it is rebuilt with them.
+            try:
+                print(f"ok       linkage: {linkage.run(conn, report=logging.info)} links")
+            except ValueError as e:      # not enough labelled data: not a refresh failure
+                conn.rollback()
+                print(f"SKIPPED  linkage: {e}")
+            except Exception as e:
+                conn.rollback()
+                failed += 1
+                print(f"FAILED   linkage: {type(e).__name__}: {e}")
             sys.exit(1 if failed else 0)
         elif a.cmd == "refresh-marts":
             print("refreshed:", db.refresh_marts(conn))
         elif a.cmd == "link-fars-fra":
-            from railkit import linkage as L
             db.migrate(conn)
-            pairs = L.load_pairs(conn, 2015, 2026)
-            train = [p for p in pairs if p["year"] <= a.train_end]
-            test = [p for p in pairs if p["year"] > a.train_end]
-            model = L.fit(train)
-            print(f"weights fit on {model.n_match} true pairs / {model.n_nonmatch} non-matches "
-                  f"(<= {a.train_end}); evaluating on {a.train_end + 1}+")
-            conn.execute("TRUNCATE mart.fars_fra_eval")
-            for t in (-4, -2, -1, 0, 0.5):
-                e = L.evaluate(test, model, t)
-                print(e)
-                conn.execute("INSERT INTO mart.fars_fra_eval VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                             (t, e["labelled_crashes"], e["linked"], e["correct"],
-                              None if e["precision"] != e["precision"] else e["precision"], e["recall"],
-                              a.train_end, model.n_match, model.n_nonmatch))
-            links = L.assign(pairs, model, a.threshold)
-            conn.execute("TRUNCATE mart.fars_fra_links")
-            for (yr, case), v in links.items():
-                conn.execute("INSERT INTO mart.fars_fra_links VALUES (%s,%s,%s,%s,%s,%s)",
-                             (yr, case, v["reportkey"], v["score"], v["dist_km"], L.is_true_match(v)))
-            conn.commit()
-            print(f"wrote {len(links)} links at threshold {a.threshold}")
+            n = linkage.run(conn, a.train_end, a.threshold)
+            print(f"wrote {n} links at threshold {a.threshold}")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")
