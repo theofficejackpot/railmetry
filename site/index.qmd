@@ -1,23 +1,153 @@
 ---
-title: "railkit"
-subtitle: "An open rail data platform: official US data, live statistical models, optimization, and an AI agent"
+title: "Dashboard"
+format:
+  dashboard:
+    theme: cosmo
+    scrolling: true
 ---
 
-railkit loads official federal rail data (FRA, STB, BTS and linked NOAA / NHTSA / FEMA sources) into
-PostGIS and publishes models on top of it, refreshed weekly on a single self-hosted server.
+```{r}
+#| label: setup
+#| include: false
+library(railkit); library(dplyr); library(ggplot2)
+con <- rk_connect()
+rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
+stb <- read_stb(con) |>
+  filter(sub_measure == "System", railroad_mark %in% rrs,
+         measure %in% c("average_train_speed", "average_terminal_dwell_time"),
+         period_start >= as.Date("2017-03-01")) |>
+  select(railroad_mark, measure, period_start, value) |> collect()
+panel <- DBI::dbGetQuery(con, "SELECT * FROM mart.crossing_counts")
+e0 <- DBI::dbGetQuery(con, "SELECT * FROM mart.fars_fra_eval WHERE threshold = 0")
+n_acc <- DBI::dbGetQuery(con, "SELECT count(*)::int AS n FROM clean.fra_accidents")$n
+DBI::dbDisconnect(con)
 
-| Page | Status |
+hist <- stb |>
+  group_by(railroad_mark, measure) |> group_split() |>
+  lapply(function(g) cbind(g[1, c("railroad_mark", "measure")], rk_pulse(g)$history)) |>
+  bind_rows()
+through <- max(hist$period_start)
+n_anom <- sum(hist$anomaly & hist$period_start > through - 91)
+
+train <- 2015:2021; test <- 2022:2025
+d <- rk_crossing_frame(panel, train, test)
+m <- rk_fit_crossing_models(d)
+pred <- rk_predict_crossings(m, d)
+ev <- rk_evaluate(pred, d)
+cap10 <- ev$capture |> filter(top == 0.10, model == "xgb") |> pull(capture)
+fmt <- function(x) format(x, big.mark = ",")
+```
+
+## Row {height="150px"}
+
+```{r}
+#| content: valuebox
+#| title: "FRA accident records"
+list(value = fmt(n_acc), icon = "database", color = "primary")
+```
+
+```{r}
+#| content: valuebox
+#| title: "Unusual railroad-weeks, last 13 weeks"
+list(value = n_anom, icon = "activity", color = "warning")
+```
+
+```{r}
+#| content: valuebox
+#| title: "Held-out incidents in top 10% of ranked crossings"
+list(value = paste0(round(100 * cap10), "%"), icon = "geo-alt", color = "danger")
+```
+
+```{r}
+#| content: valuebox
+#| title: "FARS-FRA linkage recall (see linkage page for precision)"
+list(value = paste0(round(100 * e0$recall), "%"), icon = "link-45deg", color = "success")
+```
+
+## Row {height="380px"}
+
+```{r}
+#| label: speed-dwell-fn
+#| include: false
+trend <- function(meas, ylab) {
+  ggplot(filter(hist, measure == meas, period_start >= as.Date("2023-01-01")),
+         aes(period_start, value, colour = railroad_mark)) +
+    geom_line() +
+    geom_point(data = function(x) filter(x, anomaly), shape = 21, size = 2.5, stroke = 1) +
+    labs(x = NULL, y = ylab, colour = NULL) +
+    theme_minimal(base_size = 13) + theme(legend.position = "top")
+}
+```
+
+```{r}
+#| title: "Average train speed (circles mark unusual weeks)"
+#| fig-width: 7
+#| fig-height: 3.5
+trend("average_train_speed", "mph")
+```
+
+```{r}
+#| title: "Average terminal dwell"
+#| fig-width: 7
+#| fig-height: 3.5
+trend("average_terminal_dwell_time", "hours")
+```
+
+## Row {height="520px"}
+
+```{r}
+#| title: "Latest reported week by railroad"
+latest <- hist |>
+  group_by(railroad_mark, measure) |> arrange(period_start, .by_group = TRUE) |>
+  summarise(week = last(period_start), now = last(value),
+            year_ago = value[which.min(abs(as.numeric(period_start - (last(period_start) - 364))))],
+            .groups = "drop")
+latest |>
+  transmute(Railroad = railroad_mark,
+            Measure = recode(measure, average_train_speed = "Speed (mph)",
+                             average_terminal_dwell_time = "Dwell (hours)"),
+            `Week of` = week, Latest = round(now, 1),
+            `vs. year ago` = sprintf("%+.1f", now - year_ago)) |>
+  arrange(Measure, Railroad) |> knitr::kable()
+```
+
+```{r}
+#| title: "400 highest-ranked grade crossings (for review, not safety findings)"
+#| fig-width: 7
+#| fig-height: 4
+usa <- map_data("state")
+t400 <- d |> mutate(score = pred$xgb) |> arrange(desc(score)) |> head(400)
+ggplot() +
+  geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey95", colour = "grey75", linewidth = .2) +
+  geom_point(data = t400, aes(longitude, latitude, size = score), alpha = .5, colour = "firebrick") +
+  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + theme_void() + theme(legend.position = "none")
+```
+
+## Row {height="440px"}
+
+```{r}
+#| title: "Share of later-year crossing incidents captured, by model"
+#| fig-width: 7
+#| fig-height: 3.2
+ev$capture |>
+  mutate(model = recode(model, pois = "Poisson", nb = "Negative binomial", xgb = "XGBoost",
+                        exposure_only = "Exposure only"),
+         top = factor(paste0("Top ", 100 * top, "%"), levels = paste0("Top ", c(1, 5, 10), "%"))) |>
+  ggplot(aes(top, capture, fill = model)) + geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = NULL, y = NULL, fill = NULL) + theme_minimal(base_size = 13) + theme(legend.position = "top")
+```
+
+::: {.card title="Project status"}
+| Module | Status |
 |---|---|
-| [Rail Service Pulse](pages/service-pulse.qmd): weekly speed and dwell, anomaly flags | Live |
-| [Crossing Risk](pages/crossing-risk.qmd): Poisson vs. negative binomial vs. XGBoost on ~242K crossings | Live (map layer next) |
-| Accident Explorer and hazmat release outcomes | Planned |
-| Blocking Lab: OR-Tools railroad blocking | Planned |
-| [FARS-FRA crash linkage study](pages/fars-fra-linkage.qmd): matching two federal crash databases with no shared ID | Live |
-| Ask the Rail Network (RAG + map queries) | Planned |
+| [Rail Service Pulse](pages/service-pulse.qmd) | Live |
+| [Crossing Risk](pages/crossing-risk.qmd) | Live (interactive map next) |
+| [FARS-FRA linkage](pages/fars-fra-linkage.qmd) | Live |
+| Hazmat and weather models | Planned |
+| Blocking Lab | Planned |
+| Ask the Rail Network | Planned |
 
-Read [Methods & data](methods.qmd) for sources, caveats, and how to interpret anything labelled risk.
-
-::: {.disclaimer}
-Not affiliated with, endorsed by, or sponsored by any railroad or government agency.
-Outputs are historical statistics, not safety advice.
+STB data through week of `r format(through, "%b %d, %Y")`. See [Methods & data](methods.qmd).
+Not affiliated with any railroad or agency. Historical statistics, not safety advice.
 :::
