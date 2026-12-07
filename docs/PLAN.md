@@ -83,8 +83,10 @@ All US-government, no key needed for small pulls. Use Socrata `/resource/<id>.js
 ## Status (2026-12-06)
 Phase 1 done locally (droplet not yet provisioned). Phase 2 done. Phase 3 done except the Shiny
 explorer and PMTiles layer. Phase 6 done. A walk-forward backtest of service forecasts and alert rules
-(STB weekly filings, 2017 on) was added to Phase 2. Phases 4, 5, 7 not started. Sources still only probed,
-not loaded: NARN, NOAA Storm Events / AORC, STB waybill, Amtrak, eCFR.
+(STB weekly filings, 2017 on) was added to Phase 2, as were terminal congestion episodes and a
+track-section view (BTS network lines matched to accidents, 2012 on). Weather likelihood still needs NOAA.
+A Weather Watch map overlays the NWS 7-day forecast and congested terminals on subdivisions. Phases 4, 5, 7 not started. Sources still only probed,
+not loaded: NOAA Storm Events / AORC, STB waybill, Amtrak, eCFR.
 
 ## Phases 2-7 (outline)
 | Phase | Deliverable | Key choices to settle then |

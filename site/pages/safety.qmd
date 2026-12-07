@@ -1,0 +1,66 @@
+---
+title: "Safety"
+toc: false
+---
+
+Where have incidents concentrated, and what goes with them? Scores here rank places for a closer
+look. They are not safety findings.
+
+```{r}
+#| include: false
+library(railkit); library(dplyr); library(ggplot2)
+con <- rk_connect()
+x <- DBI::dbGetQuery(con, "SELECT longitude, latitude FROM mart.crossing_counts WHERE incidents > 2 AND latitude BETWEEN 24 AND 50")
+t <- DBI::dbGetQuery(con, "
+  SELECT (floor(temperature_f / 10) * 10)::int AS temp, avg((primary_cause_code LIKE 'T1%')::int)::float8 AS shape,
+         avg((primary_cause_code LIKE 'T2%')::int)::float8 AS rail
+    FROM clean.fra_accidents WHERE year >= 2012 AND temperature_f >= 0 AND temperature_f < 110 GROUP BY 1 ORDER BY 1")
+ev <- DBI::dbGetQuery(con, "SELECT threshold, precision, recall FROM mart.fars_fra_eval ORDER BY threshold")
+DBI::dbDisconnect(con)
+```
+
+::: {.grid}
+
+::: {.g-col-12 .g-col-md-4 .landing}
+### [Crossing risk](crossing-risk.qmd)
+Which road crossings have higher modeled risk, tested on years the models never saw.
+
+```{r}
+#| fig-height: 2.4
+#| fig-alt: "Map of crossings with repeated incidents."
+ggplot() + geom_polygon(data = map_data("state"), aes(long, lat, group = group), fill = "grey92", colour = "white") +
+  geom_point(data = x, aes(longitude, latitude), size = .3, colour = "#6a3d9a", alpha = .6) +
+  coord_quickmap() + theme_void()
+```
+:::
+
+::: {.g-col-12 .g-col-md-4 .landing}
+### [Track & weather](track-sections.qmd)
+How track faults shift with temperature, and which rail lines see the most.
+
+```{r}
+#| fig-height: 2.4
+#| fig-alt: "Share of accidents from track-shape faults rises in heat; rail faults rise in cold."
+ggplot(t, aes(temp)) + geom_line(aes(y = shape), colour = "#b2182b", linewidth = 1) +
+  geom_line(aes(y = rail), colour = "#2166ac", linewidth = 1) + theme_void()
+```
+:::
+
+::: {.g-col-12 .g-col-md-4 .landing}
+### [Crash linkage](fars-fra-linkage.qmd)
+Matching fatal crossing crashes across two federal databases that share no ID.
+
+```{r}
+#| fig-height: 2.4
+#| fig-alt: "Share of proposed links that are right, and share of known links found."
+if (nrow(ev)) {
+  e0 <- ev[ev$threshold == 0, ]
+  b <- data.frame(what = c("Links found that are right", "Known links found"), v = c(e0$precision, e0$recall))
+  ggplot(b, aes(v, what)) + geom_col(fill = "#1b7837", width = .5) +
+    geom_text(aes(x = 0.03, label = paste0(what, ": ", round(100 * v), "%")), hjust = 0, colour = "white", size = 3.6) +
+    scale_x_continuous(limits = c(0, 1)) + theme_void()
+}
+```
+:::
+
+:::

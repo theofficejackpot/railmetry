@@ -1,156 +1,311 @@
 ---
-title: "Dashboard"
-format:
-  dashboard:
-    theme: cosmo
-    scrolling: true
+title: "railkit"
+pagetitle: "This week | railkit"
+page-layout: full
+toc: false
 ---
 
 ```{r}
-#| label: setup
+#| label: data
 #| include: false
-library(railkit); library(dplyr); library(ggplot2)
+library(railkit); library(dplyr)
 con <- rk_connect()
-rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
+sub <- DBI::dbGetQuery(con, "SELECT owner, subdivision, miles, trains_per_day, lines::text AS lines, cells::text AS cells FROM mart.subdivision")
+wx <- DBI::dbGetQuery(con, "
+  SELECT cell_lat, cell_lon, min(temp_f)::float8 AS low, max(temp_f)::float8 AS high,
+         min(day) AS first_day, max(day) AS last_day, max(fetched_at) AS fetched
+    FROM clean.nws_forecast GROUP BY 1, 2")
+hist <- DBI::dbGetQuery(con, "
+  SELECT t.owner, t.subdivision, count(DISTINCT a.reportkey)::int AS total,
+         count(DISTINCT a.reportkey) FILTER (WHERE a.temperature_f >= 90)::int AS hot,
+         count(DISTINCT a.reportkey) FILTER (WHERE a.temperature_f < 20)::int AS cold
+    FROM mart.accident_track t JOIN clean.fra_accidents a USING (reportkey)
+   WHERE a.year >= 2012 AND a.primary_cause_code ~ '^T[12]'
+   GROUP BY 1, 2")
 stb <- read_stb(con) |>
-  filter(sub_measure == "System", railroad_mark %in% rrs,
-         measure %in% c("average_train_speed", "average_terminal_dwell_time"),
-         period_start >= as.Date("2017-03-01")) |>
+  filter(sub_measure == "System", measure == "average_train_speed",
+         railroad_mark %in% c("BNSF", "UP", "CSXT", "NS", "CN")) |>
   select(railroad_mark, measure, period_start, value) |> collect()
 panel <- DBI::dbGetQuery(con, "SELECT * FROM mart.crossing_counts")
-e0 <- DBI::dbGetQuery(con, "SELECT * FROM mart.fars_fra_eval WHERE threshold = 0")
-n_acc <- DBI::dbGetQuery(con, "SELECT count(*)::int AS n FROM clean.fra_accidents")$n
+heat <- DBI::dbGetQuery(con, "
+  SELECT CASE WHEN temperature_f >= 90 THEN 'hot' ELSE 'mild' END AS band,
+         avg((primary_cause_code LIKE 'T1%')::int)::float8 AS share
+    FROM (SELECT DISTINCT ON (reportkey) temperature_f, coalesce(primary_cause_code, '') AS primary_cause_code
+            FROM clean.fra_accidents WHERE year >= 2012 ORDER BY reportkey) a
+   WHERE temperature_f >= 90 AND temperature_f <= 130 OR temperature_f >= 60 AND temperature_f < 80
+   GROUP BY 1")
+link <- DBI::dbGetQuery(con, "SELECT recall, precision FROM mart.fars_fra_eval WHERE threshold = 0")
+dwell <- read_stb(con) |>
+  filter(measure == "average_terminal_dwell_time", sub_measure != "System",
+         railroad_mark %in% c("BNSF", "UP", "CSXT", "NS", "CN")) |>
+  select(railroad_mark, sub_measure, period_start, value) |> collect()
 DBI::dbDisconnect(con)
-
-hist <- stb |>
-  group_by(railroad_mark, measure) |> group_split() |>
-  lapply(function(g) cbind(g[1, c("railroad_mark", "measure")], rk_pulse(g)$history)) |>
-  bind_rows()
-through <- max(hist$period_start)
-# A railroad with unusual speed and dwell in the same week counts once.
-n_anom <- hist |> filter(anomaly, period_start > through - 91) |>
-  distinct(railroad_mark, period_start) |> nrow()
-
-train <- 2015:2021; test <- 2022:2025
-d <- rk_crossing_frame(panel, train, test)
-m <- rk_fit_crossing_models(d)
-pred <- rk_predict_crossings(m, d)
-ev <- rk_evaluate(pred, d)
-# Same selection as the Crossing Risk page: the model capturing most incidents in the top 10%.
-c10 <- ev$capture |> filter(top == 0.10) |> select(model, capture) |> tibble::deframe()
-best <- c("pois", "nb", "xgb")[which.max(c10[c("pois", "nb", "xgb")])]
-best_name <- c(pois = "Poisson", nb = "Negative binomial", xgb = "XGBoost")[[best]]
-linkage_recall <- if (nrow(e0) == 1 && !is.na(e0$recall)) paste0(round(100 * e0$recall), "%") else "n/a"
-fmt <- function(x) format(x, big.mark = ",")
-```
-
-## Row {height="150px"}
-
-```{r}
-#| content: valuebox
-#| title: "FRA accident records"
-list(value = fmt(n_acc), icon = "database", color = "primary")
+have <- nrow(sub) > 0 && nrow(wx) > 0
 ```
 
 ```{r}
-#| content: valuebox
-#| title: "Unusual railroad-weeks, last 13 weeks"
-list(value = n_anom, icon = "activity", color = "warning")
-```
-
-::: {.valuebox icon="geo-alt" color="danger"}
-Caught in top 10%, `r best_name` (exposure only: `r round(100 * c10[["exposure_only"]])`%)
-
-`r paste0(round(100 * c10[[best]]), "%")`
-:::
-
-```{r}
-#| content: valuebox
-#| title: "FARS-FRA linkage recall (see linkage page for precision)"
-list(value = linkage_recall, icon = "link-45deg", color = "success")
-```
-
-## Row {height="380px"}
-
-```{r}
-#| label: speed-dwell-fn
+#| label: build
 #| include: false
-trend <- function(meas, ylab) {
-  ggplot(filter(hist, measure == meas, period_start >= as.Date("2023-01-01")),
-         aes(period_start, value, colour = railroad_mark)) +
-    geom_line() +
-    geom_point(data = function(x) filter(x, anomaly), shape = 21, size = 2.5, stroke = 1) +
-    labs(x = NULL, y = ylab, colour = NULL) +
-    theme_minimal(base_size = 13) + theme(legend.position = "top")
+have_map <- nrow(sub) > 0 && nrow(wx) > 0
+if (have_map) {
+cells <- lapply(sub$cells, jsonlite::fromJSON)
+long <- bind_rows(lapply(seq_len(nrow(sub)), function(i) {
+  data.frame(i = i, cell_lat = cells[[i]][, 1], cell_lon = cells[[i]][, 2])
+})) |> inner_join(wx, by = c("cell_lat", "cell_lon"))
+temps <- long |> group_by(i) |> summarise(low = min(low), high = max(high))
+d <- sub |> mutate(i = row_number()) |> inner_join(temps, by = "i") |>
+  left_join(hist, by = c("owner", "subdivision")) |>
+  mutate(across(c(total, hot, cold), ~ coalesce(.x, 0L)))
+features <- lapply(seq_len(nrow(d)), function(k) {
+  r <- d[k, ]
+  list(o = r$owner, s = r$subdivision, m = round(r$miles), t = r$trains_per_day,
+       lo = r$low, hi = r$high, n = r$total, h = r$hot, c = r$cold,
+       g = jsonlite::fromJSON(r$lines, simplifyVector = FALSE))
+})
+states <- ggplot2::map_data("state")
+outline <- unname(lapply(split(states[c("long", "lat")], states$group),
+                         function(p) unname(as.matrix(round(p, 2)))))
+issued <- format(max(wx$fetched), "%b %d, %Y %H:%M %Z")
+
+# Approximate city or yard locations; STB reports terminals by name only.
+places <- read.table(sep = "|", header = TRUE, strip.white = TRUE, text = "
+terminal|lat|lon
+BARSTOW, CA|34.90|-117.03
+DENVER, CO|39.78|-104.99
+FORT WORTH, TX (BNSF)|32.79|-97.33
+GALESBURG, IL|40.95|-90.37
+KANSAS CITY, KS (BNSF)|39.09|-94.63
+LINCOLN, NE|40.82|-96.71
+MEMPHIS, TN (BNSF)|35.08|-90.05
+NORTHTOWN, MN|45.04|-93.27
+PASCO, WA|46.23|-119.09
+TULSA, OK|36.11|-96.01
+BATON ROUGE, LA (CN)|30.47|-91.18
+CHAMPAIGN, IL|40.11|-88.24
+FOND DU LAC, WI|43.77|-88.45
+GEISMAR, LA|30.22|-91.01
+JACKSON, MS (CN)|32.32|-90.19
+KIRK YARD|41.60|-87.31
+MARKHAM YARD|41.59|-87.67
+MEMPHIS, TN (CN)|35.07|-90.07
+PROCTOR, MN|46.74|-92.22
+STEVENS POINT, WI|44.52|-89.57
+BALTIMORE, MD|39.28|-76.60
+CHICAGO, IL (CSX)|41.74|-87.69
+CINCINNATI, OH|39.14|-84.55
+CUMBERLAND, MD|39.64|-78.76
+HAMLET, NC|34.88|-79.70
+INDIANAPOLIS, IN|39.74|-86.27
+JACKSONVILLE, FL|30.35|-81.70
+LOUISVILLE, KY|38.19|-85.74
+NASHVILLE, TN|36.13|-86.77
+ROCKY MOUNT, NC|35.94|-77.80
+SELKIRK, NY|42.55|-73.82
+TOLEDO, OH|41.63|-83.57
+WAYCROSS, GA|31.22|-82.37
+WILLARD, OH|41.05|-82.73
+ALLENTOWN, PA|40.60|-75.48
+ATLANTA, GA|33.80|-84.45
+BELLEVUE, OH|41.28|-82.84
+BIRMINGHAM, AL|33.52|-86.83
+CHATTANOOGA, TN|35.04|-85.24
+CONWAY, PA|40.66|-80.24
+DECATUR, AL|34.61|-86.98
+ELKHART, IN|41.67|-86.00
+HARRISBURG, PA|40.24|-76.89
+LINWOOD, NC|35.74|-80.31
+MACON, GA|32.83|-83.64
+ROANOKE, VA|37.27|-79.95
+CHICAGO, IL (UP)|41.91|-87.90
+FORT WORTH, TX (UP)|32.74|-97.34
+HOUSTON (ENGLEWOOD), TX|29.78|-95.31
+LIVONIA, LA|30.56|-91.55
+NORTH LITTLE ROCK, AR|34.77|-92.27
+NORTH PLATTE EAST, NE|41.14|-100.74
+NORTH PLATTE WEST,NE|41.14|-100.80
+PINE BLUFF, AR|34.23|-92.00
+ROSEVILLE, CA|38.74|-121.30
+SANTA TERESA, NM|31.86|-106.70
+WEST COLTON, CA|34.07|-117.37")
+dwell_week <- max(dwell$period_start)
+# Latest week against the median of the year before it, the same "normal" as the Congestion page.
+now <- dwell |> group_by(railroad_mark, terminal = sub_measure) |>
+  summarise(latest = value[which.max(period_start)], week = max(period_start),
+            normal = median(value[period_start < max(period_start) & period_start >= max(period_start) - 367]),
+            .groups = "drop") |>
+  filter(week == dwell_week) |> mutate(over = latest / normal - 1)
+unplaced <- setdiff(now$terminal, places$terminal)
+terms <- inner_join(now, places, by = "terminal") |>
+  transmute(r = railroad_mark, n = terminal, h = round(latest, 1), b = round(normal, 1),
+            p = round(100 * over), lat, lon)
 }
+
+# Crossing model: same train and test windows as the Crossing Risk page.
+train <- 2015:2021; test <- 2022:2025
+cx <- rk_crossing_frame(panel, train, test)
+models <- rk_fit_crossing_models(cx)
+pred <- rk_predict_crossings(models, cx)
+ev <- rk_evaluate(pred, cx)
+cap <- ev$capture |> filter(top == 0.10)
+score <- setNames(cap$capture, cap$model)
+best <- c("pois", "nb", "xgb")[which.max(score[c("pois", "nb", "xgb")])]
+top_cross <- cx |> mutate(e = round(pred[[best]], 2)) |> arrange(desc(e)) |> head(150) |>
+  transmute(id = crossing_id, st = state, lat = latitude, lon = longitude, t = trains_per_day, e)
+
+if (have_map) {
+  writeLines(paste0(
+    "const WATCH=", jsonlite::toJSON(features, auto_unbox = TRUE, na = "null"),
+    ";const STATES=", jsonlite::toJSON(outline),
+    ";const TERMS=", jsonlite::toJSON(terms),
+    ";const CROSS=", jsonlite::toJSON(top_cross, na = "null"), ";"), "map-data.js")
+}
+
+# "This week" figures, using the map's default thresholds.
+on <- if (have_map) filter(d, !is.na(trains_per_day), trains_per_day >= 5) else NULL
+n_cold <- if (have_map) sum(on$low < 10) else NA
+n_heat <- if (have_map) sum(on$high >= 90) else NA
+n_jam <- if (have_map) sum(terms$p >= 20) else NA
+latest <- rk_latest(stb)
+slower <- sum(latest$now < latest$year_ago, na.rm = TRUE)
+compared <- sum(!is.na(latest$year_ago))
+lines_word <- function(n) paste(n, ifelse(n == 1, "rail line", "rail lines"))
 ```
+
+Open rail safety and service data, modeled and refreshed weekly.
+**As of:** service data week of `r format(max(stb$period_start), "%b %d, %Y")``r if (have_map) paste0(", weather forecast fetched ", format(max(wx$fetched), "%b %d, %Y")) else ""`.
 
 ```{r}
-#| title: "Average train speed (circles mark unusual weeks)"
-#| fig-width: 7
-#| fig-height: 3.5
-trend("average_train_speed", "mph")
+#| results: asis
+card <- function(big, text, href, link) {
+  cat('<div class="g-col-12 g-col-md-4"><div class="stat"><div class="stat-big">', big,
+      '</div><div>', text, '</div><a href="', href, '">', link, ' &rarr;</a></div></div>\n', sep = "")
+}
+cat('<div class="grid">\n')
+if (have_map) {
+  if (n_heat > n_cold) card(n_heat, paste("rail lines forecast hot enough (90°F+) that track-shape faults are a bigger share of accidents"),
+                            "pages/track-sections.html", "What this means")
+  else card(n_cold, paste0("rail lines forecast below 10°F, where broken rail and joint faults are a bigger share of accidents",
+                           if (n_heat > 0) paste0("; ", lines_word(n_heat), " forecast 90°F+") else ""),
+            "pages/track-sections.html", "What this means")
+  card(n_jam, "rail yards where cars are waiting at least 20% longer than usual", "pages/congestion.html", "Which yards")
+}
+card(paste0(slower, " of ", compared), "major railroads running slower than a year ago", "pages/service-pulse.html", "Service trends")
+cat('</div>\n')
 ```
+
+## Where
 
 ```{r}
-#| title: "Average terminal dwell"
-#| fig-width: 7
-#| fig-height: 3.5
-trend("average_terminal_dwell_time", "hours")
+#| results: asis
+#| eval: !expr "!have_map"
+cat("**Map not available yet.** Run `railkit refresh`, then render again.")
 ```
 
-## Row {height="520px"}
+```{=html}
+<div id="map-block">
+<style>
+  .watch-controls { display:flex; flex-wrap:wrap; gap:1.5rem; align-items:end; margin:.5rem 0; }
+  .watch-controls label { display:block; font-size:.9rem; }
+  #watch-map { height:min(620px, 70vh, 90vw); border:1px solid #ccc; background:#fff; }
+  .sw { display:inline-block; width:1.6em; height:.35em; vertical-align:middle; margin-right:.3em; }
+  #watch-table td, #watch-table th, #term-table td, #term-table th { padding:.15rem .6rem; }
+</style>
+<details id="map-settings"><summary>Map settings: thresholds, railroad, layers</summary>
+<div class="watch-controls">
+  <label>Cold watch: forecast low below <b id="vcold"></b>°F<br><input id="cold" type="range" min="-20" max="32" value="10"></label>
+  <label>Heat watch: forecast high at or above <b id="vheat"></b>°F<br><input id="heat" type="range" min="70" max="110" value="90"></label>
+  <label>Only rail lines with at least <b id="vtrains"></b> trains a day<br><input id="trains" type="range" min="0" max="60" value="5"></label>
+  <label>Railroad<br><select id="rr"><option value="">All</option><option>BNSF</option><option>UP</option><option>CSXT</option><option>NS</option><option value="CN">CN (yards only)</option></select></label>
+  <label>Congested yard: waiting <b id="vover"></b>%+ longer than usual<br><input id="over" type="range" min="0" max="60" step="5" value="20"></label>
+  <label><input type="checkbox" id="show-wx" checked> Weather layer<br><input type="checkbox" id="show-terms" checked> Congestion layer<br><input type="checkbox" id="show-cross" checked> Crossing risk layer</label>
+</div>
+</details>
+<script>if (window.innerWidth > 700) document.getElementById("map-settings").open = true;</script>
+<p id="watch-summary"></p>
+<div id="watch-map"></div>
+<p><span class="sw" style="background:#2166ac"></span>Cold watch (rail and joint faults)
+&nbsp; <span class="sw" style="background:#b2182b"></span>Heat watch (track geometry faults)
+&nbsp; <span class="sw" style="background:#bbb"></span>Neither. Thicker means more trains.
+&nbsp; <span style="color:#e08214">&#9679;</span> Congested yard (bigger is worse), <span style="color:#777">&#9675;</span> normal.
+&nbsp; <span style="color:#6a3d9a">&#9679;</span> 150 crossings with the highest modeled risk. Click anything for detail.</p>
+<details><summary>Tables: congested yards and busiest rail lines under watch</summary>
+<h3>Congested yards</h3><div class="table-responsive"><table id="term-table" class="table table-sm"></table></div>
+<h3>Busiest rail lines under weather watch</h3><div class="table-responsive"><table id="watch-table" class="table table-sm"></table></div>
+</details>
+<details><summary>What the map is and is not</summary>
+<ul>
+<li>A watch list for looking, not a prediction. A "rail line" here is a <em>subdivision</em>, a railroad's named line segment.</li>
+<li>Trains a day is the typical figure in FRA's crossing inventory, which can be years old. No public feed shows where trains are now.</li>
+<li>Weather is read on a 1-degree grid (about 100 km); a line is flagged if any part meets the threshold.</li>
+<li>Rail temperature in sun runs well above air temperature; these thresholds are air temperature.</li>
+<li>Yard locations are approximate. A congested yard near a flagged line is a coincidence of place, not cause.</li>
+<li>Crossing ranks come from a model of past incident reports. They are not inspection results.</li>
+</ul>
+</details>
+</div>
+<script>
+// The map (about 4 MB of data) loads only when it is about to scroll into view.
+(function () {
+  const target = document.getElementById("watch-map");
+  const add = src => new Promise((ok, bad) => {
+    const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = bad; document.body.appendChild(s);
+  });
+  function load() {
+    const css = document.createElement("link");
+    css.rel = "stylesheet"; css.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
+    document.head.appendChild(css);
+    add("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js")
+      .then(() => add("map-data.js")).then(() => add("map.js"))
+      .catch(() => { target.textContent = "The map could not be loaded."; });
+  }
+  const seen = new IntersectionObserver((entries, obs) => {
+    if (entries.some(e => e.isIntersecting)) { obs.disconnect(); load(); }
+  }, {rootMargin: "200px"});
+  seen.observe(target);
+})();
+</script>
+```
+
+## What we learned
 
 ```{r}
-#| title: "Latest reported week by railroad"
-rk_latest(stb) |>
-  transmute(Railroad = railroad_mark,
-            Measure = recode(measure, average_train_speed = "Speed (mph)",
-                             average_terminal_dwell_time = "Dwell (hours)"),
-            `Week of` = week, Latest = round(now, 1),
-            `vs. year ago` = sprintf("%+.1f", now - year_ago)) |>
-  arrange(Measure, Railroad) |> knitr::kable()
+#| results: asis
+find <- function(title, text, href) {
+  cat('<div class="g-col-12 g-col-md-6"><a class="finding" href="', href, '"><h3>', title, '</h3><p>', text, '</p></a></div>\n', sep = "")
+}
+pct <- function(x) paste0(round(100 * x), "%")
+cat('<div class="grid">\n')
+find("Crossings with higher modeled risk",
+     paste0("The 10% of crossings the model ranked highest had ", pct(score[best]), " of the incidents in later years it never saw, against ",
+            pct(score["exposure_only"]), " for ranking by traffic alone."), "pages/crossing-risk.html")
+share <- setNames(heat$share, heat$band)
+find("Heat and track shape",
+     paste0("Faults in track shape are ", pct(share["hot"]), " of accidents at 90°F and above, against ", pct(share["mild"]),
+            " at 60-79°F."), "pages/track-sections.html")
+find("Yard congestion", "How often yards clog, how long they take to recover, and why the early-warning signs are weak.",
+     "pages/congestion.html")
+find("Can the forecast be trusted?", "Every forecast and alert rule replayed week by week against simple rules.",
+     "pages/service-pulse.html#backtest")
+if (nrow(link)) find("Linking two crash databases",
+     paste0("Matching federal records with no shared ID: ", pct(link$recall), " of known links recovered."),
+     "pages/fars-fra-linkage.html")
+cat('</div>\n')
 ```
 
-```{r}
-#| title: "400 highest-ranked grade crossings (for review, not safety findings)"
-#| fig-width: 7
-#| fig-height: 4
-usa <- map_data("state")
-t400 <- d |> mutate(score = pred[[best]]) |> arrange(desc(score)) |> head(400)
-ggplot() +
-  geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey95", colour = "grey75", linewidth = .2) +
-  geom_point(data = t400, aes(longitude, latitude, size = score), alpha = .5, colour = "firebrick") +
-  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + labs(caption = paste("Ranked by", best_name)) +
-  theme_void() + theme(legend.position = "none")
-```
+## What's under the hood
 
-## Row {height="440px"}
-
-```{r}
-#| title: "Share of later-year crossing incidents captured, by model"
-#| fig-width: 7
-#| fig-height: 3.2
-ev$capture |>
-  mutate(model = recode(model, pois = "Poisson", nb = "Negative binomial", xgb = "XGBoost",
-                        exposure_only = "Exposure only"),
-         top = factor(paste0("Top ", 100 * top, "%"), levels = paste0("Top ", c(1, 5, 10), "%"))) |>
-  ggplot(aes(top, capture, fill = model)) + geom_col(position = "dodge") +
-  scale_y_continuous(labels = scales::percent) +
-  labs(x = NULL, y = NULL, fill = NULL) + theme_minimal(base_size = 13) + theme(legend.position = "top")
-```
-
-::: {.card title="Project status"}
-| Module | Status |
+| Page | Technique |
 |---|---|
-| [Rail Service Pulse](pages/service-pulse.qmd) | Live |
-| [Backtest](pages/backtest.qmd) | Live |
-| [Crossing Risk](pages/crossing-risk.qmd) | Live (interactive map next) |
-| [FARS-FRA linkage](pages/fars-fra-linkage.qmd) | Live |
-| Hazmat and weather models | Planned |
-| Blocking Lab | Planned |
-| Ask the Rail Network | Planned |
+| [Crossing risk](pages/crossing-risk.qmd) | Poisson, negative binomial and XGBoost, tested on held-out years |
+| [Crash linkage](pages/fars-fra-linkage.qmd) | Fellegi-Sunter record linkage with labelled validation |
+| [Service trends](pages/service-pulse.qmd) | Robust STL anomalies, STL + ETS forecasts, walk-forward backtest |
+| [Track & weather](pages/track-sections.qmd) | Spatial matching of accidents to the rail network |
+| [Congestion](pages/congestion.qmd) | Episode detection and precursor testing against base rates |
+| [How it works](methods.qmd) | Python loaders, Postgres, R models, Quarto, scheduled refresh |
 
-STB data through week of `r format(through, "%b %d, %Y")`. See [Methods & data](methods.qmd).
-Not affiliated with any railroad or agency. Historical statistics, not safety advice.
+Code: [github.com/theofficejackpot/railmetry](https://github.com/theofficejackpot/railmetry)
+
+::: {.disclaimer}
+Not affiliated with, endorsed by, or sponsored by any railroad or government agency.
+Outputs are historical statistics and forecasts, not safety advice.
 :::

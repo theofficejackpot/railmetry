@@ -79,10 +79,10 @@ nginx -t && systemctl reload nginx
 certbot --nginx -d "$DOMAIN" -m "$EMAIL" --agree-tos --non-interactive --redirect
 
 echo "== systemd units"
-for u in railkit-refresh.service railkit-refresh.timer railkit-backup.service railkit-backup.timer railkit-notify@.service; do
+for u in railkit-refresh.service railkit-refresh.timer railkit-backup.service railkit-backup.timer railkit-weather.service railkit-weather.timer railkit-notify@.service; do
   install -m 644 "$(dirname "$0")/systemd/$u" /etc/systemd/system/$u
 done
 systemctl daemon-reload
-systemctl enable --now railkit-refresh.timer railkit-backup.timer
+systemctl enable --now railkit-refresh.timer railkit-backup.timer railkit-weather.timer
 
 echo "== done. Next: add uptime monitor for https://$DOMAIN, then push to main to trigger the first deploy."

@@ -1,0 +1,165 @@
+---
+title: "Track & weather"
+---
+
+Where do track-caused rail accidents happen, and do they follow the temperature? FRA accident
+reports are matched to the BTS national rail network and grouped by subdivision.
+
+```{r}
+#| label: setup
+library(railkit); library(dplyr); library(tidyr); library(ggplot2)
+con <- rk_connect()
+acc <- DBI::dbGetQuery(con, "
+  SELECT DISTINCT ON (a.reportkey) a.reportkey, a.year, a.temperature_f, a.primary_cause_code,
+         a.latitude, a.longitude, t.owner, t.subdivision, t.reported_subdivision, t.owner_matched
+    FROM clean.fra_accidents a LEFT JOIN mart.accident_track t USING (reportkey)
+   WHERE a.year >= 2012 ORDER BY a.reportkey")
+miles <- DBI::dbGetQuery(con, "
+  SELECT owner, subdivision, sum(miles)::float8 AS miles FROM clean.narn_lines
+   WHERE subdivision IS NOT NULL GROUP BY 1, 2")
+rrs <- c("BNSF", "UP", "CSXT", "NS")
+DBI::dbDisconnect(con)
+have <- any(!is.na(acc$subdivision))
+```
+
+```{r}
+#| results: asis
+#| eval: !expr "!have"
+cat("**Rail network not loaded yet.** Run `railkit refresh`, then render again.")
+knitr::knit_exit()
+```
+
+```{r}
+acc <- acc |>
+  mutate(group = case_when(grepl("^T1", primary_cause_code) ~ "Track geometry",
+                           grepl("^T2", primary_cause_code) ~ "Rail and joints",
+                           TRUE ~ "Everything else"),
+         temp = ifelse(temperature_f >= -60 & temperature_f <= 130, temperature_f, NA),
+         band = cut(temp, c(-Inf, 10, 32, 60, 80, 90, Inf), right = FALSE,
+                    labels = c("below 10", "10-31", "32-59", "60-79", "80-89", "90+")))
+```
+
+## Heat, cold and track failures
+
+Accidents since 2012.
+
+```{r}
+#| fig-cap: "Of the accidents reported in each temperature band, the share caused by each kind of track fault."
+acc |> filter(!is.na(band)) |> count(band, group) |> group_by(band) |>
+  mutate(share = n / sum(n), total = sum(n)) |> ungroup() |> filter(group != "Everything else") |>
+  ggplot(aes(band, share, fill = group)) + geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Temperature at the accident (°F)", y = "Share of accidents", fill = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+```{r}
+#| results: asis
+sh <- acc |> filter(!is.na(band)) |> group_by(band) |>
+  summarise(geom = mean(group == "Track geometry"), rail = mean(group == "Rail and joints"), n = n())
+g <- setNames(sh$geom, sh$band); r <- setNames(sh$rail, sh$band)
+cat("Track-geometry faults (wide gauge, buckled or misaligned rail) are **", round(100 * g["90+"]),
+    "%** of accidents at 90°F and above, against ", round(100 * g["60-79"]), "% at 60-79°F. Rail and joint faults are ",
+    round(100 * r["below 10"]), "% below 10°F against ", round(100 * r["60-79"]), "% at 60-79°F. ",
+    "These are **shares of accidents, not the chance of an accident**: they do not say how many trains ran in each kind of weather.", sep = "")
+```
+
+## By subdivision
+
+```{r}
+sec <- acc |> filter(owner %in% rrs, !is.na(subdivision), group != "Everything else")
+by_sec <- sec |> group_by(owner, subdivision) |>
+  summarise(track = n(), hot = sum(temp >= 90, na.rm = TRUE), cold = sum(temp < 20, na.rm = TRUE),
+            lat = median(latitude), lon = median(longitude), .groups = "drop") |>
+  left_join(miles, by = c("owner", "subdivision")) |>
+  mutate(per100 = 100 * track / miles)
+```
+
+```{r}
+#| fig-cap: "Subdivisions with track-caused accidents since 2012. Size: number of accidents. Colour: share of them at 90°F or above."
+usa <- map_data("state")
+ggplot() +
+  geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey96", colour = "grey75", linewidth = .2) +
+  geom_point(data = filter(by_sec, track >= 5) |> arrange(hot / track),
+             aes(lon, lat, size = track, colour = hot / track), alpha = .75) +
+  scale_colour_gradient(low = "grey55", high = "#b2182b", labels = scales::percent, name = "At 90°F+") +
+  scale_size_area(max_size = 7, name = "Accidents") +
+  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + theme_void() + theme(legend.position = "bottom")
+```
+
+### Most track-caused accidents
+
+```{r}
+by_sec |> arrange(desc(track)) |> head(15) |>
+  transmute(Railroad = owner, Subdivision = subdivision, `Track-caused` = track, `At 90°F+` = hot,
+            `Below 20°F` = cold, `Route miles` = round(miles), `Per 100 miles` = round(per100, 1)) |>
+  knitr::kable()
+```
+
+## Backtest: would a heat watch list have worked?
+
+Stand at the start of each year from 2018. Pick 50 subdivisions using earlier years only, then count
+how many of that year's **hot-weather track accidents** happened on them.
+
+```{r}
+hot <- function(d) d$temp >= 90 & !is.na(d$temp)
+all_secs <- miles |> filter(owner %in% rrs)
+years <- 2018:max(sec$year)
+res <- bind_rows(lapply(years, function(y) {
+  past <- filter(sec, year < y); now <- filter(sec, year == y); now <- now[hot(now), ]
+  if (!nrow(now)) return(NULL)
+  counts <- function(d) count(d, owner, subdivision)
+  picks <- list(
+    "Most past hot-weather track accidents" = counts(past[hot(past), ]),
+    "Most past track accidents (any weather)" = counts(past),
+    "Longest subdivisions" = transmute(all_secs, owner, subdivision, n = miles))
+  bind_rows(Map(function(name, p) {
+    top <- slice_max(p, n, n = 50, with_ties = FALSE)
+    data.frame(year = y, list = name, cases = nrow(now),
+               caught = nrow(semi_join(now, top, by = c("owner", "subdivision"))))
+  }, names(picks), picks))
+}))
+summ <- res |> group_by(list) |> summarise(caught = sum(caught), cases = sum(cases)) |>
+  mutate(share = caught / cases) |> arrange(desc(share))
+summ |> transmute(`Watch list` = list, `Caught` = caught, `Hot-weather track accidents` = cases,
+                  Share = paste0(round(100 * share), "%")) |> knitr::kable()
+```
+
+```{r}
+#| results: asis
+s <- setNames(summ$share, summ$list)
+h <- s["Most past hot-weather track accidents"]
+rival <- max(s[names(s) != "Most past hot-weather track accidents"])
+n <- summ$cases[1]
+noise <- 2 * sqrt(h * (1 - h) / n)          # rough 95% margin on a share from n cases
+cat("**Verdict.** Fifty of ", format(nrow(all_secs), big.mark = ","), " subdivisions is only ",
+    round(100 * 50 / nrow(all_secs)), "% of them, yet heat history caught ", round(100 * h),
+    "% of later hot-weather track accidents. The best alternative list caught ", round(100 * rival), "%. ",
+    if (abs(h - rival) <= noise) paste0("With only ", n, " cases, a gap that size could easily be chance, so this does not show that heat history is the better guide.")
+    else if (h > rival) "The gap is larger than chance would easily explain, so hot-weather trouble spots look distinct."
+    else "A simpler list did clearly better than heat history.", sep = "")
+```
+
+## How good is the matching?
+
+```{r}
+norm <- function(x) gsub("[^A-Z0-9]", "", gsub("\\(.*?\\)|\\b(SUBDIVISION|SUBDIV|SUB|DISTRICT|DIST|DIVISION|DIV|LINE|BRANCH)\\b", "", toupper(x), perl = TRUE))
+v <- acc |> filter(owner %in% rrs, owner_matched, !is.na(subdivision), !is.na(reported_subdivision)) |>
+  mutate(a = norm(subdivision), b = norm(reported_subdivision),
+         agree = a != "" & b != "" & (mapply(grepl, a, b, MoreArgs = list(fixed = TRUE)) |
+                                      mapply(grepl, b, a, MoreArgs = list(fixed = TRUE))))
+v |> group_by(Railroad = owner) |>
+  summarise(`Reports naming a subdivision` = n(), `Map agrees` = paste0(round(100 * mean(agree)), "%")) |>
+  knitr::kable()
+```
+
+Where a report names its subdivision, this is how often the map match gives the same name. A low
+figure can mean different naming as well as a wrong match.
+
+## Limits
+
+- Accident locations are usable from about 2012; earlier reports mostly record `0, 0`.
+- Subdivision names come from the network map, which leaves many segments unnamed.
+- Temperature is the value written on the accident report.
+- To estimate the **likelihood** of an accident, the next step is hourly weather (NOAA) for ordinary
+  days at the same places, compared with accident days.

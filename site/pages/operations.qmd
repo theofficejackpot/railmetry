@@ -1,0 +1,50 @@
+---
+title: "Operations"
+toc: false
+---
+
+How are the railroads running, and where is traffic backing up?
+
+```{r}
+#| include: false
+library(railkit); library(dplyr); library(ggplot2)
+con <- rk_connect()
+d <- read_stb(con) |>
+  filter(railroad_mark == "BNSF" | railroad_mark %in% c("UP", "CSXT", "NS", "CN"),
+         measure %in% c("average_train_speed", "average_terminal_dwell_time"),
+         period_start >= as.Date("2024-01-01")) |>
+  select(railroad_mark, measure, sub_measure, period_start, value) |> collect()
+DBI::dbDisconnect(con)
+thumb <- theme_void() + theme(legend.position = "none")
+```
+
+::: {.grid}
+
+::: {.g-col-12 .g-col-md-6 .landing}
+### [Service trends](service-pulse.qmd)
+Weekly train speed and yard waiting time, unusual weeks, an 8-week forecast, and a backtest of how
+good those forecasts have been.
+
+```{r}
+#| fig-height: 2
+#| fig-alt: "Weekly train speed by railroad since 2024."
+d |> filter(measure == "average_train_speed", sub_measure == "System") |>
+  ggplot(aes(period_start, value, colour = railroad_mark)) + geom_line() + thumb
+```
+:::
+
+::: {.g-col-12 .g-col-md-6 .landing}
+### [Congestion](congestion.qmd)
+Which yards clogged, how long they took to recover, and whether anything warned of it first.
+
+```{r}
+#| fig-height: 2
+#| fig-alt: "Number of yards well above their usual waiting time, by week."
+d |> filter(measure == "average_terminal_dwell_time", sub_measure != "System") |>
+  group_by(railroad_mark, sub_measure) |> mutate(high = value >= 1.2 * median(value)) |>
+  group_by(period_start) |> summarise(yards = sum(high)) |>
+  ggplot(aes(period_start, yards)) + geom_area(fill = "#e08214", alpha = .8) + thumb
+```
+:::
+
+:::

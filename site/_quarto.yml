@@ -1,23 +1,41 @@
 project:
   type: website
   output-dir: _site
+  resources:
+    - map.js
+  post-render:
+    - post-render.R
 
 website:
   title: "railkit"
   navbar:
     left:
       - href: index.qmd
-        text: Dashboard
-      - href: pages/service-pulse.qmd
-        text: Rail Service Pulse
-      - href: pages/backtest.qmd
-        text: Backtest
-      - href: pages/crossing-risk.qmd
-        text: Crossing Risk
-      - href: pages/fars-fra-linkage.qmd
-        text: FARS-FRA Linkage
+        text: This week
+      - text: Operations
+        menu:
+          - href: pages/operations.qmd
+            text: Overview
+          - href: pages/service-pulse.qmd
+            text: Service trends
+          - href: pages/congestion.qmd
+            text: Congestion
+      - text: Safety
+        menu:
+          - href: pages/safety.qmd
+            text: Overview
+          - href: pages/crossing-risk.qmd
+            text: Crossing risk
+          - href: pages/track-sections.qmd
+            text: Track & weather
+          - href: pages/fars-fra-linkage.qmd
+            text: Crash linkage
       - href: methods.qmd
-        text: Methods & data
+        text: How it works
+    right:
+      - icon: github
+        href: https://github.com/theofficejackpot/railmetry
+        aria-label: GitHub repository
   page-footer: "Independent open-source project. Not affiliated with any railroad or agency."
 
 format:

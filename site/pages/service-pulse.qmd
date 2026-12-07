@@ -1,6 +1,10 @@
 ---
-title: "Rail Service Pulse"
+title: "Service trends"
 ---
+
+::: {.panel-tabset}
+
+## Now and next
 
 Weekly **system-level** average train speed and terminal dwell for the Class I railroads that
 report to the STB (EP 724), with an 8-week baseline forecast, anomaly flags, and a national
@@ -42,6 +46,15 @@ lab <- c(average_train_speed = "Average train speed (mph)",
 ```
 
 ```{r}
+#| label: latest-table
+#| tbl-cap: "Latest reported week against the same week a year earlier."
+rk_latest(raw) |>
+  transmute(Railroad = railroad_mark, Measure = lab[measure], `Week of` = week, Latest = round(now, 1),
+            `Vs. year ago` = ifelse(is.na(year_ago), "NA", sprintf("%+.1f", now - year_ago))) |>
+  arrange(Measure, Railroad) |> knitr::kable()
+```
+
+```{r}
 #| label: fig-pulse
 #| fig-height: 9
 #| fig-cap: "Weekly system averages since 2023 with 8-week forecast (80% / 95% bands). Red points are anomalies; shaded columns are weeks with new weather-disaster declarations in 5+ states."
@@ -61,7 +74,7 @@ ggplot() +
   theme_minimal(base_size = 10) + theme(strip.text.y = element_text(size = 8))
 ```
 
-## Latest anomalies
+### Latest anomalies
 
 ```{r}
 hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
@@ -70,7 +83,7 @@ hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
   arrange(desc(Week)) |> head(15) |> knitr::kable()
 ```
 
-## How to read this
+### How to read this
 
 - **Anomaly** = the week's value is more than 3.5 robust standard deviations from what trend and
   annual seasonality predict (robust STL decomposition, MAD-based). Flags mark unusual weeks to look
@@ -81,3 +94,9 @@ hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
   week. It is context, not attribution: a hurricane in Florida does not slow a Midwest railroad.
 - **Railroads shown**: BNSF, UP, CSXT, NS, CN, the ones with continuous reporting since 2017.
   CP and KCS stopped reporting separately in 2025 when CPKC replaced them, so they are excluded.
+
+## Backtest {#backtest}
+
+{{< include _backtest.qmd >}}
+
+:::

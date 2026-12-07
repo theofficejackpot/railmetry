@@ -1,10 +1,11 @@
 ---
-title: "Methods & data"
+title: "How it works"
 ---
 
 ## Principles
 
-- **Official sources only**, through official APIs or bulk downloads. No scraping.
+- **Official sources only**, through official APIs or bulk downloads. One exception: STB's weekly
+  spreadsheets have no API, so their links are read from its web page and each file is fetched once.
 - Raw records are stored verbatim with provenance (source, upstream version, fetch time); typed
   tables are derived from them in SQL, so every number can be traced back.
 - Every pull is validated: schema drift or a suspiciously small download aborts the load and keeps
@@ -18,11 +19,40 @@ title: "Methods & data"
 | Highway-rail incidents (Form 57) | FRA | Crossing collisions | Loaded |
 | Crossing inventory (Form 71) | FRA | Crossing attributes and exposure | Loaded |
 | Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online | Loaded |
-| Weekly EP 724 filings (one spreadsheet per railroad per week) | STB | Speed and dwell as filed, for the Backtest page (no API: file links are read from STB's page) | Loaded |
-| North American Rail Network lines | BTS | Network map | Planned |
+| North American Rail Network lines (US) | BTS | Track owner and subdivision | Loaded |
+| 7-day forecast (api.weather.gov) | National Weather Service | Home page map | Loaded |
+| Weekly EP 724 filings (one spreadsheet per railroad per week) | STB | Speed and dwell as filed, for the service backtest (no API: file links are read from STB's page) | Loaded |
 | Storm Events, AORC hourly weather | NOAA | Weather effects | Planned |
 | Disaster declarations | FEMA | Disruption overlay | Loaded |
 | Fatality Analysis Reporting System | NHTSA | Crash linkage study | Loaded |
+
+## What is loaded
+
+```{r}
+#| echo: false
+con <- railkit::rk_connect()
+counts <- DBI::dbGetQuery(con, "
+  SELECT 'Rail accidents' AS \"Records\", count(*)::int AS \"Rows\" FROM clean.fra_accidents
+  UNION ALL SELECT 'Crossing incidents', count(*)::int FROM raw.fra_crossing_incidents
+  UNION ALL SELECT 'Crossings in the inventory', count(*)::int FROM clean.fra_crossing_inventory
+  UNION ALL SELECT 'Weekly service metric values', count(*)::int FROM clean.stb_ep724
+  UNION ALL SELECT 'Weekly service filings', count(*)::int FROM clean.stb_filings
+  UNION ALL SELECT 'Rail network segments', count(*)::int FROM clean.narn_lines
+  UNION ALL SELECT 'Disaster declarations', count(*)::int FROM clean.fema_declarations
+  UNION ALL SELECT 'Fatal road crashes', count(*)::int FROM clean.fars_crashes")
+DBI::dbDisconnect(con)
+knitr::kable(counts, format.args = list(big.mark = ","))
+```
+
+## Project status
+
+| Part | Status |
+|---|---|
+| Service trends, backtest, congestion | Built |
+| Crossing risk, track and weather, crash linkage, home page map | Built |
+| Hazmat release and weather-likelihood models | Planned |
+| Blocking optimization | Planned |
+| Question-answering assistant | Planned |
 
 ## Known data caveats
 

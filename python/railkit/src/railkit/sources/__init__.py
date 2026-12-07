@@ -2,6 +2,8 @@ from railkit.sources.base import Loader, LoadResult
 from railkit.sources.socrata import SocrataLoader
 from railkit.sources.fars import FarsLoader
 from railkit.sources.fema import FemaLoader
+from railkit.sources.narn import NarnLinesLoader
+from railkit.sources.nws import NwsForecastLoader
 from railkit.sources.stb import StbEp724Loader
 from railkit.sources.stb_filings import StbFilingsLoader
 
@@ -35,8 +37,11 @@ REGISTRY: dict[str, Loader] = {
         StbFilingsLoader(),
         FemaLoader(),
         FarsLoader(),
+        NarnLinesLoader(),
+        NwsForecastLoader(),
     )
 }
 
 # Sources refreshed by `railkit refresh` with no --source flag.
-DEFAULT = list(REGISTRY)
+# The forecast needs the subdivisions built from other sources, so `refresh` runs it afterwards.
+DEFAULT = [n for n in REGISTRY if n != "nws_forecast"]

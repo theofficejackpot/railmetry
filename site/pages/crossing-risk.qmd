@@ -1,5 +1,5 @@
 ---
-title: "Crossing Risk"
+title: "Crossing risk"
 ---
 
 Which highway-rail grade crossings have the most incidents, and can we rank them ahead of time?

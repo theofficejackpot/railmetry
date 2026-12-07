@@ -2,7 +2,7 @@ import argparse
 import logging
 import sys
 
-from railkit import check_sources, db, linkage
+from railkit import check_sources, db, linkage, sections, trackmatch
 from railkit.sources import DEFAULT, REGISTRY
 
 
@@ -19,6 +19,8 @@ def main(argv=None) -> None:
     lk = sub.add_parser("link-fars-fra", help="FARS<->FRA record-linkage study")
     lk.add_argument("--train-end", type=int, default=2019, help="last year used to estimate weights")
     lk.add_argument("--threshold", type=float, default=0.0)
+    sub.add_parser("match-track", help="assign accidents to rail lines and subdivisions")
+    sub.add_parser("build-sections", help="subdivision shapes and typical train counts")
     sub.add_parser("status", help="show last refresh per source")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -52,6 +54,27 @@ def main(argv=None) -> None:
                 conn.rollback()
                 failed += 1
                 print(f"FAILED   linkage: {type(e).__name__}: {e}")
+            try:
+                print(f"ok       track match: {trackmatch.run(conn)} accidents")
+            except ValueError as e:
+                conn.rollback()
+                print(f"SKIPPED  track match: {e}")
+            except Exception as e:
+                conn.rollback()
+                failed += 1
+                print(f"FAILED   track match: {type(e).__name__}: {e}")
+            if not a.source or "all" in a.source:
+                try:
+                    print(f"ok       subdivisions: {sections.build(conn)}")
+                    res = REGISTRY["nws_forecast"].refresh(conn)
+                    print(f"{res.status:8} nws_forecast: {res.rows} cells")
+                except ValueError as e:
+                    conn.rollback()
+                    print(f"SKIPPED  weather watch: {e}")
+                except Exception as e:
+                    conn.rollback()
+                    failed += 1
+                    print(f"FAILED   weather watch: {type(e).__name__}: {e}")
             sys.exit(1 if failed else 0)
         elif a.cmd == "refresh-marts":
             print("refreshed:", db.refresh_marts(conn))
@@ -59,6 +82,12 @@ def main(argv=None) -> None:
             db.migrate(conn)
             n = linkage.run(conn, a.train_end, a.threshold)
             print(f"wrote {n} links at threshold {a.threshold}")
+        elif a.cmd == "match-track":
+            db.migrate(conn)
+            print(f"matched {trackmatch.run(conn)} accidents to rail lines")
+        elif a.cmd == "build-sections":
+            db.migrate(conn)
+            print(f"built {sections.build(conn)} subdivisions")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")

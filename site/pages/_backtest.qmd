@@ -1,13 +1,9 @@
----
-title: "Backtest"
----
-
 If you had stood at each week in the past with only what had been filed by then, how good would
 your forecasts and alerts have been? This page replays weekly train speed and terminal dwell for
 the Class I railroads, the same way a trading strategy is tested on price history.
 
 ```{r}
-#| label: setup
+#| label: bt-setup
 library(railkit); library(dplyr); library(ggplot2)
 con <- rk_connect()
 rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
@@ -32,13 +28,14 @@ mlab <- c(last_value = "Same as this week", avg_8wk = "8-week average",
 
 ```{r}
 #| results: asis
-#| eval: !expr "!have"
-cat("**Not enough weekly filings loaded yet.** Run `railkit refresh --source stb_filings`, then render again.")
-knitr::knit_exit()
+if (!have) {
+  cat("**Not enough weekly filings loaded yet.** Run `railkit refresh --source stb_filings`, then render again.")
+  knitr::opts_chunk$set(eval = FALSE)
+}
 ```
 
 ```{r}
-#| label: run
+#| label: bt-run
 filed_long <- bind_rows(
   transmute(filed, railroad_mark, period_start, measure = "average_train_speed", value = system_speed_mph),
   transmute(filed, railroad_mark, period_start, measure = "average_terminal_dwell_time", value = system_dwell_hours))
@@ -61,15 +58,18 @@ scores <- rk_score_forecasts(fc, by = "measure")
 if (length(skipped)) cat("*Left out for lack of filed history: ", paste(skipped, collapse = ", "), ".*", sep = "")
 ```
 
-## The rules of the game
+### The rules of the game
 
-- **Inputs** are the figures in each railroad's own weekly filing
-  (`r format(min(filed$period_start), "%b %Y")` to `r format(max(filed$period_start), "%b %Y")`).
-- **Outcomes** are scored against today's published figures.
-- At each week the model is refitted from scratch on earlier weeks only. Forecasting starts after
-  about two years of history, in `r format(min(fc$origin), "%B %Y")`.
+```{r}
+#| results: asis
+cat("- **Inputs** are the figures in each railroad's own weekly filing (", format(min(filed$period_start), "%b %Y"),
+    " to ", format(max(filed$period_start), "%b %Y"), ").\n",
+    "- **Outcomes** are scored against today's published figures.\n",
+    "- At each week the model is refitted on earlier weeks only. Forecasting starts after about two years of history, in ",
+    format(min(fc$origin), "%B %Y"), ".\n", sep = "")
+```
 
-## Do filed numbers match today's?
+### Do filed numbers match today's?
 
 ```{r}
 cmp <- inner_join(filed_long, now, by = c("railroad_mark", "measure", "period_start"),
@@ -87,7 +87,7 @@ A difference means the spreadsheet and today's dataset disagree. That can be a l
 rounding, or a different definition; these tables cannot say which. STB could also have replaced a
 spreadsheet after it was first filed, which would not show here.
 
-## Forecasts: does the model beat doing nothing clever?
+### Forecasts: does the model beat doing nothing clever?
 
 **Skill** is the improvement over "same as this week". Zero means no better; negative means worse.
 
@@ -131,7 +131,7 @@ cat("**Verdict.** The model had the smallest average miss in **", wins, " of ", 
     else ", close to what it claims.", sep = "")
 ```
 
-### Replay: terminal dwell, forecast four weeks earlier
+#### Replay: terminal dwell, forecast four weeks earlier
 
 ```{r}
 #| fig-height: 7
@@ -145,7 +145,7 @@ fc |> filter(measure == "average_terminal_dwell_time", horizon == 4, method == "
   labs(x = NULL, y = "Hours (black: actual, blue: forecast and 80% range)") + theme_minimal()
 ```
 
-## Alerts: when a rule fired, did the problem last?
+### Alerts: when a rule fired, did the problem last?
 
 An alert **holds** if the next 4 weeks still average at least 5% worse than the 8 weeks before it.
 The **base rate** is how often any week passes that test. A rule that does not beat the base rate
@@ -190,7 +190,7 @@ cat("Among rules with at least 20 alerts, the problem lasted after **", round(10
 With only a handful of alerts, a hit rate is mostly noise: 3 of 5 and 30 of 50 are not equally
 convincing.
 
-## Try your own rule
+### Try your own rule
 
 A rule is any true/false value per week, built from that week and earlier ones. The R package
 scores it the same way:
@@ -204,7 +204,7 @@ bnsf <- read_stb(rk_connect()) |>
 rk_score_alerts(bnsf, rk_rule_change(bnsf, threshold = 0.08, direction = "up"), direction = "up")
 ```
 
-## Limits
+### Limits
 
 - Today's choice of method and thresholds was made knowing the whole history. A backtest cannot
   remove that hindsight; only results on weeks yet to come can.
@@ -212,3 +212,9 @@ rk_score_alerts(bnsf, rk_rule_change(bnsf, threshold = 0.08, direction = "up"), 
 - Filings before spring 2017 use an older form with no system speed figure, and most earlier ones
   are PDFs, so the replay starts in 2017.
 - A weekly figure is filed several days after the week ends, so a real alert would arrive that late.
+
+```{r}
+#| eval: true
+#| include: false
+knitr::opts_chunk$set(eval = TRUE)
+```

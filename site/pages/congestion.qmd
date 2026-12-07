@@ -1,0 +1,122 @@
+---
+title: "Congestion"
+---
+
+Which yards clogged, how long did they take to recover, and did anything move first? This page
+looks at weekly terminal dwell reported to the STB by five Class I railroads.
+
+```{r}
+#| label: setup
+library(railkit); library(dplyr); library(tidyr); library(ggplot2)
+con <- rk_connect()
+rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
+stb <- read_stb(con) |>
+  filter(railroad_mark %in% rrs, measure %in% c(
+    "average_terminal_dwell_time", "average_cars_on_line", "average_trains_holding_total",
+    "average_trains_holding_crew", "average_trains_holding_locomotive",
+    "average_count_loaded_cars_not_moved_48hrs", "average_train_speed")) |>
+  select(railroad_mark, measure, sub_measure, period_start, value) |> collect()
+DBI::dbDisconnect(con)
+terminals <- stb |> filter(measure == "average_terminal_dwell_time", sub_measure != "System")
+groups <- terminals |> group_by(railroad_mark, sub_measure) |> group_split()
+episodes <- bind_rows(lapply(groups, function(g) {
+  e <- rk_episodes(g)
+  if (nrow(e)) cbind(railroad_mark = g$railroad_mark[1], terminal = g$sub_measure[1], e)
+}))
+```
+
+An **episode** is dwell at least 20% above that terminal's normal level (the median of the previous
+year) for two weeks running. It ends after two weeks back within 5% of that starting level. If that has not happened within a year,
+the higher dwell is counted as the terminal's **new normal** and not as a jam still clearing.
+There were **`r nrow(episodes)`** episodes across `r length(groups)` terminals since
+`r format(min(terminals$period_start), "%Y")` (the first year only sets the baseline).
+
+## When and where terminals clogged
+
+```{r}
+#| fig-height: 11
+#| fig-cap: "Each bar is one congestion episode; darker bars peaked further above normal."
+bars <- episodes |>
+  mutate(end = onset + 7 * weeks, over = peak / baseline - 1)
+ggplot(bars) +
+  geom_segment(aes(onset, terminal, xend = end, yend = terminal, colour = over), linewidth = 3) +
+  scale_colour_gradient(low = "#f4a582", high = "#67001f", labels = scales::percent, name = "Peak above normal") +
+  facet_grid(railroad_mark ~ ., scales = "free_y", space = "free_y") +
+  labs(x = NULL, y = NULL) + theme_minimal(base_size = 10) + theme(legend.position = "top")
+```
+
+## How long recovery took
+
+```{r}
+episodes |> group_by(Railroad = railroad_mark) |>
+  summarise(Episodes = n(), Recovered = sum(outcome == "recovered"),
+            `Typical weeks to recover` = median(weeks[outcome == "recovered"]),
+            `Became the new normal` = sum(outcome == "new normal"),
+            `Still open` = sum(outcome == "ongoing"), .groups = "drop") |>
+  knitr::kable()
+```
+
+### Longest episodes that did recover
+
+```{r}
+episodes |> filter(outcome == "recovered") |> arrange(desc(weeks), desc(peak / baseline)) |> head(12) |>
+  transmute(Railroad = railroad_mark, Terminal = terminal, Started = onset, Recovered = recovered,
+            Weeks = weeks, `Normal (hours)` = round(baseline, 1), `Peak (hours)` = round(peak, 1)) |>
+  knitr::kable()
+```
+
+## What moved first?
+
+For each episode: was a railroad-wide indicator already unusual in the **4 weeks before** it
+started? "Unusual" is 10% worse than its own previous-year median (5% for train speed). The
+**any week** column asks the same of every week, so a warning sign has to beat it.
+
+```{r}
+ind <- list(
+  "Trains held (all reasons)"     = list(m = "average_trains_holding_total", s = "Total"),
+  "Trains held for crew"          = list(m = "average_trains_holding_crew", s = "Total"),
+  "Trains held for locomotive"    = list(m = "average_trains_holding_locomotive", s = "Total"),
+  "Loaded cars not moved 48h"     = list(m = "average_count_loaded_cars_not_moved_48hrs", s = NULL),
+  "Cars on line"                  = list(m = "average_cars_on_line", s = "Total"),
+  "System train speed (falling)"  = list(m = "average_train_speed", s = "System", dir = "down", t = 0.05))
+series_for <- function(rr, i) {
+  d <- stb |> filter(railroad_mark == rr, measure == i$m)
+  if (!is.null(i$s)) d <- filter(d, sub_measure == i$s)
+  d |> group_by(period_start) |> summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+}
+pre <- bind_rows(lapply(names(ind), function(name) {
+  i <- ind[[name]]
+  bind_rows(lapply(rrs, function(rr) {
+    onsets <- sort(episodes$onset[episodes$railroad_mark == rr])
+    if (!length(onsets)) return(NULL)
+    p <- rk_precursor(series_for(rr, i), onsets, threshold = if (is.null(i$t)) 0.10 else i$t,
+                      direction = if (is.null(i$dir)) "up" else i$dir)
+    cbind(indicator = name, railroad_mark = rr, p$onsets, base = p$base_rate)
+  }))
+}))
+summ <- pre |> filter(!is.na(elevated)) |> group_by(indicator) |>
+  summarise(before = mean(elevated), any = mean(base), n = n(), .groups = "drop") |>
+  mutate(gap = before - any) |> arrange(desc(gap))
+summ |> transmute(Indicator = indicator, `Unusual before an episode` = paste0(round(100 * before), "%"),
+                  `Unusual before any week` = paste0(round(100 * any), "%"),
+                  `Difference (points)` = sprintf("%+.0f", 100 * gap), `Episodes` = n) |> knitr::kable()
+```
+
+```{r}
+#| results: asis
+top <- summ[1, ]
+cat("**Reading it.** The largest gap is for *", tolower(top$indicator), "*: unusual before ",
+    round(100 * top$before), "% of episodes against ", round(100 * top$any), "% of ordinary weeks. ",
+    if (top$gap < 0.10) "That is too small to act on: none of these railroad-wide figures warns of a single yard clogging."
+    else if (top$gap < 0.25) "That is a real but weak signal. It is unusual in ordinary weeks so often that an alert built on it would mostly be false alarms."
+    else "That is a substantial difference, worth testing as an alert.", sep = "")
+```
+
+## Limits
+
+- Dwell is reported per terminal, but the other indicators are **railroad-wide**.
+- Public data does not record what a railroad did in response, so this shows how long recovery took,
+  not which action produced it.
+- Several yards often clog together, so episodes are not independent and the percentages are less
+  certain than their counts suggest.
+- Indicators were compared after the fact; the strongest one needs to hold up on future episodes.

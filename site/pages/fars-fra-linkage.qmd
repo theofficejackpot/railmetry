@@ -1,5 +1,5 @@
 ---
-title: "FARS-FRA Linkage Study"
+title: "Crash linkage"
 ---
 
 Two federal systems record the same fatal crashes at railroad crossings: NHTSA's **FARS** (all

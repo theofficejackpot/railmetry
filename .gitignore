@@ -53,6 +53,7 @@ build/
 .Rapp.history
 *.Rcheck/
 site/_site/
+site/map-data.js
 site/.quarto/
 site/*_files/
 site/pages/*_files/
