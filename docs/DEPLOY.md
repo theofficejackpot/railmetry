@@ -19,19 +19,19 @@ Nothing refreshes by itself this way: the pages show the data as of the last pub
    Use a **dedicated** droplet, separate from other sites.
 2. Generate a deploy-only keypair: `ssh-keygen -t ed25519 -f deploy_key -N ""`.
    Public half goes to `setup.sh`; private half becomes the GitHub secret `DEPLOY_SSH_KEY`.
-3. Clone the repo to `/srv/railkit/repo` and run as root:
+3. Clone the repo to `/srv/railmetry/repo` and run as root:
    `DOMAIN=... EMAIL=... DEPLOY_PUBKEY="$(cat deploy_key.pub)" bash deploy/setup.sh`
 4. `setup.sh` installs Quarto and every R package the site needs; `render-site.sh` reinstalls the
-   `railkit` R package from the checkout on each render. Install Shiny Server (.deb from
+   `railmetry` R package from the checkout on each render. Install Shiny Server (.deb from
    posit.co) yourself when you reach the Shiny phase.
 5. GitHub repo secrets: `DEPLOY_SSH_KEY`, `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -H host`).
-6. Put `SOCRATA_APP_TOKEN` (and optional `ALERT_URL`, `RAILKIT_BACKUP_REMOTE`) in `/etc/railkit/env` (chmod 600).
-7. First load: `sudo -u railkit RAILKIT_DSN=postgresql:///railkit uv run --project python/railkit railkit refresh`.
+6. Put `SOCRATA_APP_TOKEN` (and optional `ALERT_URL`, `RAILMETRY_BACKUP_REMOTE`) in `/etc/railmetry/env` (chmod 600).
+7. First load: `sudo -u railmetry RAILMETRY_DSN=postgresql:///railmetry uv run --project python/railmetry railmetry refresh`.
    The first run also downloads about 2,500 STB weekly filings (20-30 minutes); later runs fetch only new ones.
    It also loads the rail network and about 670 weather forecasts (about 10 more minutes). The forecast then
-   refreshes daily through `railkit-weather.timer`.
+   refreshes daily through `railmetry-weather.timer`.
    This also runs the FARS-FRA linkage study (it prints `SKIPPED  linkage` until FARS and FRA
-   crossing data are loaded). Then render: `sudo -u railkit RAILKIT_DB=railkit deploy/render-site.sh`.
+   crossing data are loaded). Then render: `sudo -u railmetry RAILMETRY_DB=railmetry deploy/render-site.sh`.
 8. Add an external uptime monitor (e.g. UptimeRobot) for the site URL.
-9. Verify: `systemctl list-timers | grep railkit`; `deploy/backup.sh` then `deploy/restore-test.sh`;
+9. Verify: `systemctl list-timers | grep railmetry`; `deploy/backup.sh` then `deploy/restore-test.sh`;
    `ufw status` shows only 22/80/443.

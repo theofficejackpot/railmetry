@@ -7,7 +7,7 @@ How are the railroads running, and where is traffic backing up?
 
 ```{r}
 #| include: false
-library(railkit); library(dplyr); library(ggplot2)
+library(railmetry); library(dplyr); library(ggplot2)
 con <- rk_connect()
 d <- read_stb(con) |>
   filter(railroad_mark == "BNSF" | railroad_mark %in% c("UP", "CSXT", "NS", "CN"),

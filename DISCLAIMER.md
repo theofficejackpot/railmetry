@@ -1,6 +1,6 @@
 # Disclaimer
 
-railkit is an independent, open-source project. It is **not affiliated with, endorsed by, or
+railmetry is an independent, open-source project. It is **not affiliated with, endorsed by, or
 sponsored by** any railroad, the Federal Railroad Administration, the Surface Transportation
 Board, or any other agency or company named in it. No railroad logos or trademarks are used.
 

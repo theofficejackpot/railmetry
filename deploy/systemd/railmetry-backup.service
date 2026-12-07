@@ -1,0 +1,7 @@
+[Unit]
+Description=railmetry nightly pg_dump
+
+[Service]
+Type=oneshot
+User=railmetry
+ExecStart=/srv/railmetry/repo/deploy/backup.sh

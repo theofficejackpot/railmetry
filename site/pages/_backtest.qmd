@@ -4,7 +4,7 @@ the Class I railroads, the same way a trading strategy is tested on price histor
 
 ```{r}
 #| label: bt-setup
-library(railkit); library(dplyr); library(ggplot2)
+library(railmetry); library(dplyr); library(ggplot2)
 con <- rk_connect()
 rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
 measures <- c("average_train_speed", "average_terminal_dwell_time")
@@ -29,7 +29,7 @@ mlab <- c(last_value = "Same as this week", avg_8wk = "8-week average",
 ```{r}
 #| results: asis
 if (!have) {
-  cat("**Not enough weekly filings loaded yet.** Run `railkit refresh --source stb_filings`, then render again.")
+  cat("**Not enough weekly filings loaded yet.** Run `railmetry refresh --source stb_filings`, then render again.")
   knitr::opts_chunk$set(eval = FALSE)
 }
 ```
@@ -196,7 +196,7 @@ A rule is any true/false value per week, built from that week and earlier ones. 
 scores it the same way:
 
 ```r
-library(railkit); library(dplyr)
+library(railmetry); library(dplyr)
 bnsf <- read_stb(rk_connect()) |>
   filter(railroad_mark == "BNSF", sub_measure == "System",
          measure == "average_terminal_dwell_time") |>

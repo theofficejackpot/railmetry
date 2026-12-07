@@ -13,12 +13,12 @@ jobs:
     env:
       PGHOST: localhost
       PGUSER: postgres
-      RAILKIT_TEST_ADMIN_DSN: postgresql://postgres@localhost/postgres
+      RAILMETRY_TEST_ADMIN_DSN: postgresql://postgres@localhost/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv sync --project python/railkit
-      - run: uv run --project python/railkit pytest python/railkit/tests -q
+      - run: uv sync --project python/railmetry
+      - run: uv run --project python/railmetry pytest python/railmetry/tests -q
   shell:
     runs-on: ubuntu-latest
     steps:

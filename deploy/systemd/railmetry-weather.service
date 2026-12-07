@@ -1,0 +1,15 @@
+[Unit]
+Description=railmetry daily weather forecast (refresh NWS forecast, re-render site)
+After=postgresql.service network-online.target
+Wants=network-online.target
+OnFailure=railmetry-notify@%n.service
+
+[Service]
+Type=oneshot
+User=railmetry
+WorkingDirectory=/srv/railmetry/repo
+Environment=RAILMETRY_DSN=postgresql:///railmetry
+EnvironmentFile=-/etc/railmetry/env
+ExecStart=/usr/local/bin/uv run --project python/railmetry railmetry refresh --source nws_forecast
+ExecStartPost=/srv/railmetry/repo/deploy/render-site.sh
+TimeoutStartSec=1h

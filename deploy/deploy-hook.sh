@@ -4,10 +4,10 @@
 set -euo pipefail
 case "${SSH_ORIGINAL_COMMAND:-}" in
   deploy)
-    cd /srv/railkit/repo
+    cd /srv/railmetry/repo
     git fetch --quiet origin main && git reset --hard origin/main
-    RAILKIT_DSN=postgresql:///railkit uv run --project python/railkit railkit migrate
-    /srv/railkit/repo/deploy/render-site.sh
+    RAILMETRY_DSN=postgresql:///railmetry uv run --project python/railmetry railmetry migrate
+    /srv/railmetry/repo/deploy/render-site.sh
     echo "deployed $(git rev-parse --short HEAD)";;
   *) echo "denied" >&2; exit 1;;
 esac

@@ -8,7 +8,7 @@ look. They are not safety findings.
 
 ```{r}
 #| include: false
-library(railkit); library(dplyr); library(ggplot2)
+library(railmetry); library(dplyr); library(ggplot2)
 con <- rk_connect()
 x <- DBI::dbGetQuery(con, "SELECT longitude, latitude FROM mart.crossing_counts WHERE incidents > 2 AND latitude BETWEEN 24 AND 50")
 t <- DBI::dbGetQuery(con, "
@@ -61,6 +61,16 @@ if (nrow(ev)) {
     scale_x_continuous(limits = c(0, 1)) + theme_void()
 }
 ```
+:::
+
+::: {.g-col-12 .g-col-md-6 .landing}
+### [Capital allocation](capital-allocation.qmd)
+Budget-constrained Multiple-Choice Knapsack MIP pairing HSM Empirical Bayes crossing risk with FHWA CMFs and 25-year lifecycle costs—compared against Section 130 / USDOT-style hazard ranking.
+:::
+
+::: {.g-col-12 .g-col-md-6 .landing}
+### [Hot-bearing trends](bearing-trends.qmd)
+Case study on public NTSB detector readings (`RIR-24-05`) comparing fixed thresholds vs. consecutive-detector trending, false-alarm tradeoffs, and post-2023 industry changes.
 :::
 
 :::

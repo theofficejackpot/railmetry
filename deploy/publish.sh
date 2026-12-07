@@ -51,12 +51,12 @@ PATH="$HOME/.local/opt/quarto/bin:$PATH"
 
 if [ "$refresh" = 1 ]; then
   echo "== weather forecast"
-  (cd "$repo/python/railkit" && uv run railkit refresh --source nws_forecast)
+  (cd "$repo/python/railmetry" && uv run railmetry refresh --source nws_forecast)
 fi
 if [ "$render" = 1 ]; then
   echo "== render (about 3 minutes)"
   command -v quarto >/dev/null || die "quarto not found"
-  R CMD INSTALL "$repo/r/railkit" >/dev/null 2>&1 || die "could not install the R package"
+  R CMD INSTALL "$repo/r/railmetry" >/dev/null 2>&1 || die "could not install the R package"
   (cd "$repo/site" && quarto render) || die "render failed; nothing was published"
 fi
 

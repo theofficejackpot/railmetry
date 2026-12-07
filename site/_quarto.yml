@@ -7,7 +7,7 @@ project:
     - post-render.R
 
 website:
-  title: "railkit"
+  title: "Railmetry"
   favicon: favicon.svg
   navbar:
     left:
@@ -27,8 +27,12 @@ website:
             text: Overview
           - href: pages/crossing-risk.qmd
             text: Crossing risk
+          - href: pages/capital-allocation.qmd
+            text: Capital allocation
           - href: pages/track-sections.qmd
             text: Track & weather
+          - href: pages/bearing-trends.qmd
+            text: Hot-bearing trends
           - href: pages/fars-fra-linkage.qmd
             text: Crash linkage
       - href: methods.qmd

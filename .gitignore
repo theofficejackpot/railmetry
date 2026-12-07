@@ -34,7 +34,7 @@ data/
 *.xlsx
 tiles/
 *.pmtiles
-!python/railkit/tests/fixtures/*.json
+!python/railmetry/tests/fixtures/*.json
 
 # --- python ---
 .venv/

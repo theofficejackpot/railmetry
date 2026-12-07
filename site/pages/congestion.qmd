@@ -7,7 +7,7 @@ looks at weekly terminal dwell reported to the STB by five Class I railroads.
 
 ```{r}
 #| label: setup
-library(railkit); library(dplyr); library(tidyr); library(ggplot2)
+library(railmetry); library(dplyr); library(tidyr); library(ggplot2)
 con <- rk_connect()
 rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
 stb <- read_stb(con) |>

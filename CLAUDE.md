@@ -1,4 +1,4 @@
-# railkit: guidance for Claude Code
+# railmetry: guidance for Claude Code
 
 Open-source US rail data platform. Python ingests official federal data into
 Postgres/PostGIS; R models and publishes through a Quarto site, Shiny apps and FastAPI on ONE
@@ -16,16 +16,16 @@ Full plan and verified source table: `docs/PLAN.md`. Update phase status there a
 - No CDN yet (add Cloudflare proxy only if traffic appears). Rate-limit the agent from day one.
 
 ## Layout
-- `python/railkit/`  ingestion (`sources/`), `db.py` (migrations), `cli.py`, tests with fixtures.
+- `python/railmetry/`  ingestion (`sources/`), `db.py` (migrations), `cli.py`, tests with fixtures.
 - `db/migrations/`   numbered SQL; `raw.*` = verbatim JSONB, `clean.*` = typed materialized views,
   `mart.*` = model-ready. Add a new numbered file; never edit an applied one.
-- `r/railkit/`       thin DBI readers for `clean.*`. `site/` Quarto. `deploy/` server scripts.
+- `r/railmetry/`       thin DBI readers for `clean.*`. `site/` Quarto. `deploy/` server scripts.
 
-## Commands (run from `python/railkit`; Postgres 18 bin on PATH: /opt/homebrew/opt/postgresql@18/bin)
-- `uv run railkit check-sources`           probe every upstream source (read-only)
-- `uv run railkit migrate` / `refresh [--source X] [--force]` / `status`   (DB: `RAILKIT_DSN`, default `postgresql:///railkit_dev`)
+## Commands (run from `python/railmetry`; Postgres 18 bin on PATH: /opt/homebrew/opt/postgresql@18/bin)
+- `uv run railmetry check-sources`           probe every upstream source (read-only)
+- `uv run railmetry migrate` / `refresh [--source X] [--force]` / `status`   (DB: `RAILMETRY_DSN`, default `postgresql:///railmetry_dev`)
 - `uv run pytest -q`                       fixture-based, creates a throwaway DB, no network
-- `Rscript -e 'testthat::test_local("r/railkit")'` (set `RAILKIT_DB=railkit_dev` for DB tests)
+- `Rscript -e 'testthat::test_local("r/railmetry")'` (set `RAILMETRY_DB=railmetry_dev` for DB tests)
 - `quarto render` in `site/` (Quarto installed at `~/.local/opt/quarto/bin`)
 - Set `SOCRATA_APP_TOKEN` for faster/safer FRA pulls (a no-token full refresh takes ~10+ min).
 
@@ -33,9 +33,9 @@ Full plan and verified source table: `docs/PLAN.md`. Update phase status there a
 - Socrata: use `/resource/<id>.json`, never `/api/views/.../rows.csv` (sunset 2026-12-22). Nulls are omitted from JSON.
 - STB EP 724: portal `opendata.stb.gov` (beta); legacy xlsx ends 2026-12-31.
 - Site: five detail pages behind `Operations` / `Safety` landing pages; the home page is "This week" (map in `site/map.js`, data written to ignored `site/map-data.js` at render). The service backtest is a tab (`pages/_backtest.qmd`).
-- Home page map: `refresh` (no `--source`) rebuilds `mart.subdivision` and then `nws_forecast` (~10 min first run). A daily `railkit-weather.timer` refreshes just the forecast on the server.
+- Home page map: `refresh` (no `--source`) rebuilds `mart.subdivision` and then `nws_forecast` (~10 min first run). A daily `railmetry-weather.timer` refreshes just the forecast on the server.
 - STB weekly filings (`stb_filings`): incremental, links read from the stb.gov Rail Service Data page; `--force` re-parses stored sheets without downloading. Backtests must use only weeks <= the decision week.
-- Form 54 locations before ~2011 are mostly `0, 0` (not null): treat as missing. Track matching (`railkit match-track`, also run by `refresh`) uses 2000 on, usable from ~2012.
+- Form 54 locations before ~2011 are mostly `0, 0` (not null): treat as missing. Track matching (`railmetry match-track`, also run by `refresh`) uses 2000 on, usable from ~2012.
 - Form 54 lat/lon on ~32% of rows. Crossing inventory has current values only; filter `is_open`.
 - FARS `RAIL` holds the 7-char crossing ID (populated only on crossing crashes, ~0.4%). Bulk zips load for 2015-2024; CrashAPI blocks bots.
 - FRA Form 57 `statecode` is often missing on recent rows: link by location, not state.

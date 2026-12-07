@@ -1,7 +1,0 @@
-[Unit]
-Description=railkit nightly pg_dump
-
-[Service]
-Type=oneshot
-User=railkit
-ExecStart=/srv/railkit/repo/deploy/backup.sh

@@ -9,7 +9,7 @@ linkage works.
 
 ```{r}
 #| label: setup
-library(railkit); library(dplyr); library(ggplot2)
+library(railmetry); library(dplyr); library(ggplot2)
 con <- rk_connect()
 ev <- DBI::dbGetQuery(con, "SELECT * FROM mart.fars_fra_eval ORDER BY threshold")
 # Joins (not per-row EXISTS) so the 250K raw Form 57 rows are scanned once.

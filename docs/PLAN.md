@@ -1,12 +1,12 @@
-# railkit: roadmap and verified data sources
+# railmetry: roadmap and verified data sources
 
 ## Context
-An open-source rail data platform (**railkit**: R + Python package, official federal data only) with a live site on one hardened DigitalOcean droplet.
+An open-source rail data platform (**railmetry**: R + Python package, official federal data only) with a live site on one hardened DigitalOcean droplet.
 
 Goal of this plan: lock the repo layout and make Phase 1 executable. Phases 2-7 are outlined and get their own detailed plans when reached. **Phase 3 (crossing risk) is the first externally useful milestone.**
 
 ## Decisions
-- Repo: monorepo, public on GitHub. Package name `railkit`; repo/dir name `railmetry`.
+- Repo: monorepo, public on GitHub. Package name `railmetry`; repo/dir name `railmetry`.
 - Python (`uv`, py3.12) owns ingestion/ETL, FastAPI, OR-Tools, RAG agent. R owns modeling, forecasting, viz, Shiny, Quarto pages. Postgres/PostGIS is the shared store between them.
 - Data lands in Postgres schemas: `raw` (as-downloaded, with source URL + fetch timestamp), `clean` (typed, deduped), `mart` (model-ready).
 - Local dev via Homebrew (R, Quarto, postgresql+postgis) so no Docker dependency. Same schema migrations run locally and on the droplet.
@@ -30,9 +30,9 @@ CDN: **deferred**; add the Cloudflare proxy only if traffic appears (it also hid
 railmetry/
   CLAUDE.md                              # conventions, ground rules, phase status, commands, so Claude Code can continue the build
   README.md  LICENSE  DISCLAIMER.md      # "not affiliated"; no railroad logos
-  python/railkit/   (pyproject.toml, src/railkit/{sources,db,cli}.py, tests/)
+  python/railmetry/   (pyproject.toml, src/railmetry/{sources,db,cli}.py, tests/)
     sources/fra_accidents.py fra_crossings.py stb_metrics.py   # Phase 1
-  r/railkit/        (DESCRIPTION, R/, tests/testthat/)           # thin DB readers + helpers
+  r/railmetry/        (DESCRIPTION, R/, tests/testthat/)           # thin DB readers + helpers
   db/migrations/    (numbered .sql; PostGIS enabled)
   site/             (Quarto project: index, methods, pages/)
   apps/shiny/       (Phase 3)
@@ -44,17 +44,17 @@ railmetry/
 
 ## Phase 1 (detailed)
 Deliverables to write first: (a) `deploy/setup.sh` provisioning script (packages, nginx vhost with the routes above, ufw, systemd units/timer), (b) repo structure + first FRA/STB loaders with tests and caching, (c) `CLAUDE.md`, (d) Quarto skeleton + GitHub Actions deploy.
-1. **Local env**: `brew install r quarto postgresql@16 postgis`; `uv` project; create `railkit_dev` DB; `git init`.
+1. **Local env**: `brew install r quarto postgresql@16 postgis`; `uv` project; create `railmetry_dev` DB; `git init`.
 2. **DB + migrations**: `0001_extensions_schemas.sql` (postgis, schemas raw/clean/mart), `0002_fra_accidents`, `0003_stb_metrics`, plus a `refresh_log` table (source, fetched_at, row_count, hash).
-3. **Loaders** (`python/railkit/sources/`): FRA accidents via the FRA data portal (data.transportation.gov / Socrata API), STB EP 724 weekly service metrics (bulk file). Crossing inventory/incidents are Phase 3 but reuse the same loader base class. Shared base: download, hash, skip-if-unchanged, upsert, log.
-4. **CLI**: `railkit refresh [--source fra|stb|all]`; this is what the weekly timer calls.
-5. **R package skeleton**: `railkit::read_accidents()`, `read_stb()` via DBI/RPostgres; one testthat test.
+3. **Loaders** (`python/railmetry/sources/`): FRA accidents via the FRA data portal (data.transportation.gov / Socrata API), STB EP 724 weekly service metrics (bulk file). Crossing inventory/incidents are Phase 3 but reuse the same loader base class. Shared base: download, hash, skip-if-unchanged, upsert, log.
+4. **CLI**: `railmetry refresh [--source fra|stb|all]`; this is what the weekly timer calls.
+5. **R package skeleton**: `railmetry::read_accidents()`, `read_stb()` via DBI/RPostgres; one testthat test.
 6. **Quarto skeleton**: home, "Methods & data" page (sources, caveats, disclaimer), placeholder Service Pulse page; `quarto render` works locally.
 7. **Droplet** (`deploy/setup.sh`, run once by hand, then documented): ~4 GB droplet; non-root sudo user, SSH keys only, ufw (22/80/443), fail2ban, unattended-upgrades; nginx + certbot; Postgres+PostGIS; R + Shiny Server; Python/uv. Backups: nightly `pg_dump` to DO Spaces (or snapshots); uptime monitor (UptimeRobot/free tier).
-8. **Weekly refresh**: `railkit-refresh.service` + `.timer` (systemd), logs to journald, failure -> email/alert.
+8. **Weekly refresh**: `railmetry-refresh.service` + `.timer` (systemd), logs to journald, failure -> email/alert.
 9. **CI/CD**: `ci.yml` (pytest, testthat, quarto render); `deploy.yml` (on main: SSH deploy via restricted key, rsync site, restart units).
 
-**Phase 1 exit criteria**: `railkit refresh` populates FRA + STB tables locally and on the droplet; site is live over HTTPS with the methods page; timer has run once unattended; backup restores to a scratch DB.
+**Phase 1 exit criteria**: `railmetry refresh` populates FRA + STB tables locally and on the droplet; site is live over HTTPS with the methods page; timer has run once unattended; backup restores to a scratch DB.
 
 ## Verified data sources (probed 2026-12-06; re-verify at implementation)
 All US-government, no key needed for small pulls. Use Socrata `/resource/<id>.json|.csv` (NOT `/api/views/.../rows.csv`, which has a Sunset of 22 Dec 2026); add an app token for production pulls.
@@ -106,10 +106,10 @@ Cross-cutting: Tableau Public dashboard (embed, built from exported `mart` table
 - Crossing inventory is ~243K open crossings (not ~200K); trains/day and AADT are current-value only.
 - 4 GB RAM is tight for Postgres + Shiny + FastAPI + R model fits; fit models offline/weekly, serve precomputed results, keep XGBoost training off the request path.
 - Crossing inventory has known data-quality issues (stale exposure fields); document in methods.
-- Project naming: dir `railmetry` vs product `railkit`.
+- Project naming: dir `railmetry` vs product `railmetry`.
 
 ## Verification
-- `uv run pytest` and `Rscript -e 'testthat::test_local("r/railkit")'` pass using fixtures (no network).
-- `railkit refresh --source all` against local DB; row counts and `refresh_log` sane; second run is a no-op.
+- `uv run pytest` and `Rscript -e 'testthat::test_local("r/railmetry")'` pass using fixtures (no network).
+- `railmetry refresh --source all` against local DB; row counts and `refresh_log` sane; second run is a no-op.
 - `quarto render site/` succeeds; open locally.
-- On droplet: `curl -I https://<domain>` returns 200 with valid cert; `systemctl list-timers` shows refresh; `journalctl -u railkit-refresh` clean; `pg_restore` of the latest backup into a scratch DB works; `nmap`/`ufw status` shows only 22/80/443.
+- On droplet: `curl -I https://<domain>` returns 200 with valid cert; `systemctl list-timers` shows refresh; `journalctl -u railmetry-refresh` clean; `pg_restore` of the latest backup into a scratch DB works; `nmap`/`ufw status` shows only 22/80/443.

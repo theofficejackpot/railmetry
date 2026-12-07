@@ -4,14 +4,14 @@
 # Idempotent where practical. READ IT FIRST: it changes SSH, firewall and users.
 set -euo pipefail
 : "${DOMAIN:?set DOMAIN}"; : "${EMAIL:?set EMAIL (for the Lets Encrypt account)}"; : "${DEPLOY_PUBKEY:?set DEPLOY_PUBKEY (GitHub Actions deploy key, public half)}"
-APP_USER=railkit; APP_DIR=/srv/railkit
+APP_USER=railmetry; APP_DIR=/srv/railmetry
 
 # This script reconfigures SSH, the firewall and nginx. It is only for a new server dedicated to
-# railkit. To publish to a server that already hosts sites, use deploy/publish.sh instead.
+# railmetry. To publish to a server that already hosts sites, use deploy/publish.sh instead.
 others=""
 for f in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
   [ -e "$f" ] || continue
-  case ${f##*/} in default|railkit|railkit.conf) ;; *) others="$others $f" ;; esac
+  case ${f##*/} in default|railmetry|railmetry.conf) ;; *) others="$others $f" ;; esac
 done
 if [ -n "$others" ] && [ "${ALLOW_SHARED_SERVER:-}" != 1 ]; then
   echo "refusing to run: this server already has other nginx sites:" >&2
@@ -40,25 +40,25 @@ if ! command -v quarto >/dev/null; then
   dpkg -i /tmp/quarto.deb && rm -f /tmp/quarto.deb
 fi
 
-echo "== R packages used by site/ and the railkit R package (system library)"
+echo "== R packages used by site/ and the railmetry R package (system library)"
 Rscript -e 'install.packages(c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"), repos="https://cloud.r-project.org", Ncpus=2)'
 
 Rscript -e 'need <- c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"); miss <- setdiff(need, rownames(installed.packages())); if (length(miss)) { message("R packages failed to install: ", paste(miss, collapse=", ")); quit(status = 1) }'
 
 echo "== app user + dirs"
 id -u $APP_USER >/dev/null 2>&1 || adduser --disabled-password --gecos "" $APP_USER
-install -d -o $APP_USER -g $APP_USER $APP_DIR $APP_DIR/site $APP_DIR/repo $APP_DIR/Rlib /var/backups/railkit
+install -d -o $APP_USER -g $APP_USER $APP_DIR $APP_DIR/site $APP_DIR/repo $APP_DIR/Rlib /var/backups/railmetry
 # The repo is usually cloned as root (docs/DEPLOY.md); the deploy hook runs as $APP_USER.
 chown -R $APP_USER:$APP_USER $APP_DIR/repo
 install -d -m 700 -o $APP_USER -g $APP_USER /home/$APP_USER/.ssh
 grep -qF "$DEPLOY_PUBKEY" /home/$APP_USER/.ssh/authorized_keys 2>/dev/null || \
-  echo "restrict,command=\"/srv/railkit/repo/deploy/deploy-hook.sh\" $DEPLOY_PUBKEY" >> /home/$APP_USER/.ssh/authorized_keys
+  echo "restrict,command=\"/srv/railmetry/repo/deploy/deploy-hook.sh\" $DEPLOY_PUBKEY" >> /home/$APP_USER/.ssh/authorized_keys
 chown $APP_USER:$APP_USER /home/$APP_USER/.ssh/authorized_keys; chmod 600 /home/$APP_USER/.ssh/authorized_keys
 
-echo "== postgres: db + role (peer auth via the railkit unix user; no network listener)"
+echo "== postgres: db + role (peer auth via the railmetry unix user; no network listener)"
 [ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='$APP_USER'")" = 1 ] || sudo -u postgres createuser "$APP_USER"
-[ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='railkit'")" = 1 ] || sudo -u postgres createdb -O "$APP_USER" railkit
-sudo -u postgres psql -d railkit -c "CREATE EXTENSION IF NOT EXISTS postgis;"
+[ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='railmetry'")" = 1 ] || sudo -u postgres createdb -O "$APP_USER" railmetry
+sudo -u postgres psql -d railmetry -c "CREATE EXTENSION IF NOT EXISTS postgis;"
 sed -i "s/^#\?listen_addresses.*/listen_addresses = ''/" /etc/postgresql/16/main/postgresql.conf   # unix socket only
 systemctl restart postgresql
 
@@ -74,7 +74,7 @@ ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp
 ufw --force enable
 # Named 00-* on purpose: sshd keeps the FIRST value it reads, and Ubuntu cloud images ship
 # 50-cloud-init.conf with PasswordAuthentication yes, so a 99-* file would lose.
-cat >/etc/ssh/sshd_config.d/00-railkit.conf <<'SSH'
+cat >/etc/ssh/sshd_config.d/00-railmetry.conf <<'SSH'
 PasswordAuthentication no
 PermitRootLogin prohibit-password
 KbdInteractiveAuthentication no
@@ -84,18 +84,18 @@ systemctl reload ssh
 systemctl enable --now fail2ban unattended-upgrades
 
 echo "== nginx + TLS"
-install -m 644 "$(dirname "$0")/nginx/railkit.conf" /etc/nginx/sites-available/railkit.conf
-sed -i "s/__DOMAIN__/$DOMAIN/g" /etc/nginx/sites-available/railkit.conf
-ln -sf /etc/nginx/sites-available/railkit.conf /etc/nginx/sites-enabled/railkit.conf
+install -m 644 "$(dirname "$0")/nginx/railmetry.conf" /etc/nginx/sites-available/railmetry.conf
+sed -i "s/__DOMAIN__/$DOMAIN/g" /etc/nginx/sites-available/railmetry.conf
+ln -sf /etc/nginx/sites-available/railmetry.conf /etc/nginx/sites-enabled/railmetry.conf
 rm -f /etc/nginx/sites-enabled/default
 nginx -t && systemctl reload nginx
 certbot --nginx -d "$DOMAIN" -m "$EMAIL" --agree-tos --non-interactive --redirect
 
 echo "== systemd units"
-for u in railkit-refresh.service railkit-refresh.timer railkit-backup.service railkit-backup.timer railkit-weather.service railkit-weather.timer railkit-notify@.service; do
+for u in railmetry-refresh.service railmetry-refresh.timer railmetry-backup.service railmetry-backup.timer railmetry-weather.service railmetry-weather.timer railmetry-notify@.service; do
   install -m 644 "$(dirname "$0")/systemd/$u" /etc/systemd/system/$u
 done
 systemctl daemon-reload
-systemctl enable --now railkit-refresh.timer railkit-backup.timer railkit-weather.timer
+systemctl enable --now railmetry-refresh.timer railmetry-backup.timer railmetry-weather.timer
 
 echo "== done. Next: add uptime monitor for https://$DOMAIN, then push to main to trigger the first deploy."

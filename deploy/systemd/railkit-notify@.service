@@ -1,8 +1,0 @@
-[Unit]
-Description=Alert: %i failed
-
-[Service]
-Type=oneshot
-# Replace with a mail/webhook of your choice; /etc/railkit/env can define ALERT_URL.
-EnvironmentFile=-/etc/railkit/env
-ExecStart=/bin/sh -c 'logger -p user.crit "railkit: %i FAILED"; [ -n "$ALERT_URL" ] && curl -fsS -m 10 -d "railkit: %i failed on $(hostname)" "$ALERT_URL" || true'

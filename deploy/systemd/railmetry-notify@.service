@@ -1,0 +1,8 @@
+[Unit]
+Description=Alert: %i failed
+
+[Service]
+Type=oneshot
+# Replace with a mail/webhook of your choice; /etc/railmetry/env can define ALERT_URL.
+EnvironmentFile=-/etc/railmetry/env
+ExecStart=/bin/sh -c 'logger -p user.crit "railmetry: %i FAILED"; [ -n "$ALERT_URL" ] && curl -fsS -m 10 -d "railmetry: %i failed on $(hostname)" "$ALERT_URL" || true'

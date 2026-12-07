@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly railmetry refresh (STB publishes weekly)
+
+[Timer]
+OnCalendar=Mon *-*-* 07:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

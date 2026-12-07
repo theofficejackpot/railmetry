@@ -1,4 +1,4 @@
-# railkit
+# railmetry
 
 An open-source rail data platform: official US federal data (FRA, STB, BTS, plus linked NOAA, NHTSA,
 FEMA sources) in Postgres/PostGIS, with statistical models, optimization, and an AI agent published
@@ -8,17 +8,17 @@ on a self-hosted site. Independent project, not affiliated with any railroad or 
 ## Quick start (local)
 ```bash
 brew install postgresql@18 r uv        # Quarto: https://quarto.org/docs/get-started/
-createdb railkit_dev
-cd python/railkit
+createdb railmetry_dev
+cd python/railmetry
 uv sync
-uv run railkit check-sources          # are all upstream sources reachable?
-uv run railkit refresh                # migrate + load FRA and STB data (set SOCRATA_APP_TOKEN to speed up)
+uv run railmetry check-sources          # are all upstream sources reachable?
+uv run railmetry refresh                # migrate + load FRA and STB data (set SOCRATA_APP_TOKEN to speed up)
 uv run pytest -q
 cd ../../site && quarto render
 ```
 
 ## Layout
-`python/railkit` ingestion | `db/migrations` schema | `r/railkit` R readers | `site` Quarto |
+`python/railmetry` ingestion | `db/migrations` schema | `r/railmetry` R readers | `site` Quarto |
 `deploy` droplet provisioning, nginx, systemd | `docs/PLAN.md` roadmap and verified sources.
 
 ## Roadmap

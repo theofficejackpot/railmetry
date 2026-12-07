@@ -7,7 +7,7 @@ reports are matched to the BTS national rail network and grouped by subdivision.
 
 ```{r}
 #| label: setup
-library(railkit); library(dplyr); library(tidyr); library(ggplot2)
+library(railmetry); library(dplyr); library(tidyr); library(ggplot2)
 con <- rk_connect()
 acc <- DBI::dbGetQuery(con, "
   SELECT DISTINCT ON (a.reportkey) a.reportkey, a.year, a.temperature_f, a.primary_cause_code,
@@ -25,7 +25,7 @@ have <- any(!is.na(acc$subdivision))
 ```{r}
 #| results: asis
 #| eval: !expr "!have"
-cat("**Rail network not loaded yet.** Run `railkit refresh`, then render again.")
+cat("**Rail network not loaded yet.** Run `railmetry refresh`, then render again.")
 knitr::knit_exit()
 ```
 

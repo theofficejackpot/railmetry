@@ -18,4 +18,4 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$KEY" > ~/.ssh/id; chmod 600 ~/.ssh/id
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          ssh -i ~/.ssh/id railkit@"$HOST" deploy
+          ssh -i ~/.ssh/id railmetry@"$HOST" deploy

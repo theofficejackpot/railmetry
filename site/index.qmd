@@ -1,6 +1,6 @@
 ---
-title: "railkit"
-pagetitle: "This week | railkit"
+title: "Railmetry"
+pagetitle: "This week | Railmetry"
 page-layout: full
 toc: false
 ---
@@ -8,7 +8,7 @@ toc: false
 ```{r}
 #| label: data
 #| include: false
-library(railkit); library(dplyr)
+library(railmetry); library(dplyr)
 con <- rk_connect()
 sub <- DBI::dbGetQuery(con, "SELECT owner, subdivision, miles, trains_per_day, lines::text AS lines, cells::text AS cells FROM mart.subdivision")
 wx <- DBI::dbGetQuery(con, "
@@ -26,7 +26,18 @@ stb <- read_stb(con) |>
   filter(sub_measure == "System", measure == "average_train_speed",
          railroad_mark %in% c("BNSF", "UP", "CSXT", "NS", "CN")) |>
   select(railroad_mark, measure, period_start, value) |> collect()
-panel <- DBI::dbGetQuery(con, "SELECT * FROM mart.crossing_counts")
+cx_run <- DBI::dbGetQuery(con, "
+  SELECT run_id, data_as_of, metrics::text AS metrics
+  FROM mart.model_run
+  WHERE model_family = 'crossing_risk' AND variant = 'stage4_asof_structural'
+  ORDER BY created_at DESC LIMIT 1")
+cx_eval <- if (nrow(cx_run)) DBI::dbGetQuery(con, sprintf(
+  "SELECT model, top_share, capture FROM mart.crossing_model_eval WHERE run_id = %s", cx_run$run_id[1]
+)) else data.frame()
+cx_top <- if (nrow(cx_run)) DBI::dbGetQuery(con, sprintf(
+  "SELECT crossing_id, state, latitude, longitude, trains_per_day, pred_xgb, pred_nb, pred_pois
+     FROM mart.crossing_model_scores WHERE run_id = %s ORDER BY pred_xgb DESC LIMIT 150", cx_run$run_id[1]
+)) else data.frame()
 heat <- DBI::dbGetQuery(con, "
   SELECT CASE WHEN temperature_f >= 90 THEN 'hot' ELSE 'mild' END AS band,
          avg((primary_cause_code LIKE 'T1%')::int)::float8 AS share
@@ -141,17 +152,13 @@ terms <- inner_join(now, places, by = "terminal") |>
             p = round(100 * over), lat, lon)
 }
 
-# Crossing model: same train and test windows as the Crossing Risk page.
-train <- 2015:2021; test <- 2022:2025
-cx <- rk_crossing_frame(panel, train, test)
-models <- rk_fit_crossing_models(cx)
-pred <- rk_predict_crossings(models, cx)
-ev <- rk_evaluate(pred, cx)
-cap <- ev$capture |> filter(top == 0.10)
+# Crossing model: read persisted leak-free Stage 4 run from mart.model_run (same numbers as Crossing Risk).
+cap <- cx_eval |> filter(abs(top_share - 0.10) < 1e-6)
 score <- setNames(cap$capture, cap$model)
 best <- c("pois", "nb", "xgb")[which.max(score[c("pois", "nb", "xgb")])]
-top_cross <- cx |> mutate(e = round(pred[[best]], 2)) |> arrange(desc(e)) |> head(150) |>
-  transmute(id = crossing_id, st = state, lat = latitude, lon = longitude, t = trains_per_day, e)
+top_cross <- cx_top |>
+  transmute(id = crossing_id, st = state, lat = latitude, lon = longitude,
+            t = trains_per_day, e = round(.data[[paste0("pred_", best)]], 2))
 
 if (have_map) {
   writeLines(paste0(
@@ -199,7 +206,7 @@ cat('</div>\n')
 ```{r}
 #| results: asis
 #| eval: !expr "!have_map"
-cat("**Map not available yet.** Run `railkit refresh`, then render again.\n\n<style>#map-block { display: none; }</style>")
+cat("**Map not available yet.** Run `railmetry refresh`, then render again.\n\n<style>#map-block { display: none; }</style>")
 unlink("map-data.js")   # never show an old map
 ```
 
@@ -303,12 +310,14 @@ cat('</div>\n')
 
 | Page | Technique |
 |---|---|
-| [Crossing risk](pages/crossing-risk.qmd) | Poisson, negative binomial and XGBoost, tested on held-out years |
+| [Crossing risk](pages/crossing-risk.qmd) | Point-in-time NB (county-clustered CIs) & XGBoost, paired bootstrap |
+| [Capital allocation](pages/capital-allocation.qmd) | HSM Empirical Bayes + Multiple-Choice Knapsack MIP (HiGHS) & CMF Monte Carlo |
+| [Hot-bearing trends](pages/bearing-trends.qmd) | Wayside HBD threshold vs. trending case study (`NTSB/RIR-24-05`) |
 | [Crash linkage](pages/fars-fra-linkage.qmd) | Fellegi-Sunter record linkage with labelled validation |
 | [Service trends](pages/service-pulse.qmd) | Robust STL anomalies, STL + ETS forecasts, walk-forward backtest |
 | [Track & weather](pages/track-sections.qmd) | Spatial matching of accidents to the rail network |
 | [Congestion](pages/congestion.qmd) | Episode detection and precursor testing against base rates |
-| [How it works](methods.qmd) | Python loaders, Postgres, R models, Quarto |
+| [How it works](methods.qmd) | Python loaders, Postgres, R models, look-ahead churn audit, Quarto |
 
 Code: [github.com/theofficejackpot/railmetry](https://github.com/theofficejackpot/railmetry)
 
