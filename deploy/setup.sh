@@ -5,6 +5,19 @@
 set -euo pipefail
 : "${DOMAIN:?set DOMAIN}"; : "${EMAIL:?set EMAIL (for the Lets Encrypt account)}"; : "${DEPLOY_PUBKEY:?set DEPLOY_PUBKEY (GitHub Actions deploy key, public half)}"
 APP_USER=railkit; APP_DIR=/srv/railkit
+
+# This script reconfigures SSH, the firewall and nginx. It is only for a new server dedicated to
+# railkit. To publish to a server that already hosts sites, use deploy/publish.sh instead.
+others=""
+for f in /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*; do
+  [ -e "$f" ] || continue
+  case ${f##*/} in default|railkit|railkit.conf) ;; *) others="$others $f" ;; esac
+done
+if [ -n "$others" ] && [ "${ALLOW_SHARED_SERVER:-}" != 1 ]; then
+  echo "refusing to run: this server already has other nginx sites:" >&2
+  echo "$others" >&2
+  exit 1
+fi
 export DEBIAN_FRONTEND=noninteractive
 
 echo "== base packages"

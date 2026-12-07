@@ -1,5 +1,20 @@
 # Deploying to the droplet (manual steps)
 
+## Publish the static site to an existing web server
+
+For a server that already hosts other sites and has its nginx vhost, certificate and web root set up.
+The site is built on your own machine; only static files are copied. **Do not run `deploy/setup.sh`
+there.**
+
+1. `cp deploy/publish.env.example deploy/publish.env` and set `DEPLOY_HOST` (an SSH key login that
+   can write to the web root).
+2. `deploy/publish.sh --dry-run` to see what would change.
+3. `deploy/publish.sh` (add `--refresh` for a new weather forecast).
+
+Nothing refreshes by itself this way: the pages show the data as of the last publish.
+
+## Full dedicated server (weekly and daily refresh)
+
 1. Create an Ubuntu 24.04 droplet (about 4 GB RAM), add your SSH key, point a DNS A record at it.
    Use a **dedicated** droplet, separate from other sites.
 2. Generate a deploy-only keypair: `ssh-keygen -t ed25519 -f deploy_key -N ""`.

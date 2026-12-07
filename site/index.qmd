@@ -172,7 +172,7 @@ compared <- sum(!is.na(latest$year_ago))
 lines_word <- function(n) paste(n, ifelse(n == 1, "rail line", "rail lines"))
 ```
 
-Open rail safety and service data, modeled and refreshed weekly.
+Open rail safety and service data, modeled from official federal sources.
 **As of:** service data week of `r format(max(stb$period_start), "%b %d, %Y")``r if (have_map) paste0(", weather forecast fetched ", format(max(wx$fetched), "%b %d, %Y")) else ""`.
 
 ```{r}
@@ -201,6 +201,11 @@ cat('</div>\n')
 #| eval: !expr "!have_map"
 cat("**Map not available yet.** Run `railkit refresh`, then render again.\n\n<style>#map-block { display: none; }</style>")
 unlink("map-data.js")   # never show an old map
+```
+
+```{r}
+#| results: asis
+cat("```{=html}\n<script>window.MAP_VERSION = '", format(as.numeric(Sys.time()), scientific = FALSE, nsmall = 0), "';</script>\n```\n", sep = "")
 ```
 
 ```{=html}
@@ -257,7 +262,7 @@ unlink("map-data.js")   # never show an old map
     css.rel = "stylesheet"; css.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
     document.head.appendChild(css);
     add("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js")
-      .then(() => add("map-data.js")).then(() => add("map.js"))
+      .then(() => add("map-data.js?v=" + window.MAP_VERSION)).then(() => add("map.js?v=" + window.MAP_VERSION))
       .catch(() => { target.textContent = "The map could not be loaded."; });
   }
   const seen = new IntersectionObserver((entries, obs) => {
@@ -303,7 +308,7 @@ cat('</div>\n')
 | [Service trends](pages/service-pulse.qmd) | Robust STL anomalies, STL + ETS forecasts, walk-forward backtest |
 | [Track & weather](pages/track-sections.qmd) | Spatial matching of accidents to the rail network |
 | [Congestion](pages/congestion.qmd) | Episode detection and precursor testing against base rates |
-| [How it works](methods.qmd) | Python loaders, Postgres, R models, Quarto, scheduled refresh |
+| [How it works](methods.qmd) | Python loaders, Postgres, R models, Quarto |
 
 Code: [github.com/theofficejackpot/railmetry](https://github.com/theofficejackpot/railmetry)
 
