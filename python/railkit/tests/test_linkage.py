@@ -75,7 +75,13 @@ def test_refresh_skips_linkage_without_labelled_data(conn, monkeypatch, capsys):
     import pytest
     from railkit import cli
     monkeypatch.setenv("RAILKIT_DSN", f"postgresql:///{conn.info.dbname}")
-    monkeypatch.setattr(cli, "DEFAULT", [])
+    class Stub:                      # stands in for a source the linkage is built from
+        def refresh(self, conn, force=False):
+            return LoadResult("stub", "skipped")
+
+    monkeypatch.setattr(cli, "DEFAULT", ["fars_crashes"])
+    monkeypatch.setattr(cli, "REGISTRY", {"fars_crashes": Stub(), "nws_forecast": Stub()})
+    from railkit.sources.base import LoadResult
     with pytest.raises(SystemExit) as exit_:
         cli.main(["refresh"])
     assert exit_.value.code == 0

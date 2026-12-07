@@ -15,6 +15,8 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from railkit.sources.base import NotReady
+
 CAND_SQL = """
 SELECT f.year, f.st_case, f.crash_date, f.hour, f.minute, f.fatals, f.rail_crossing_id,
        i.reportkey, i.crossing_id, i.incident_date, i.incident_time, i.users_killed,
@@ -78,7 +80,7 @@ def fit(pairs: list[Pair], n_fields: int = 4, alpha: float = 0.5) -> FSModel:
     pairs = [p for p in pairs if p["rail_crossing_id"] is not None]
     n_true = sum(is_true_match(p) for p in pairs)
     if n_true < MIN_LABELLED or len(pairs) - n_true < MIN_LABELLED:
-        raise ValueError(
+        raise NotReady(
             f"need at least {MIN_LABELLED} labelled true and non-match pairs to estimate weights; "
             f"got {n_true} true / {len(pairs) - n_true} non-match. Widen the training years.")
     m = [defaultdict(float) for _ in range(n_fields)]
@@ -150,7 +152,7 @@ def run(conn, train_end: int = 2019, threshold: float = 0.0, report=print) -> in
     test = [p for p in pairs if p["year"] > train_end]
     model = fit(train)
     if not any(is_true_match(p) for p in test):
-        raise ValueError(f"no labelled crashes after {train_end} to evaluate on")
+        raise NotReady(f"no labelled crashes after {train_end} to evaluate on")
     report(f"weights fit on {model.n_match} true pairs / {model.n_nonmatch} non-matches "
            f"(<= {train_end}); evaluating on {train_end + 1}+")
     conn.execute("TRUNCATE mart.fars_fra_eval")

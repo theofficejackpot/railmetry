@@ -12,6 +12,8 @@ from typing import Iterable
 
 import psycopg
 
+from railkit.sources.base import NotReady
+
 MAX_DIST_M = 500.0
 CELL = 0.01                              # degrees, about 1 km north-south
 ALIASES = {"CSX": "CSXT", "ATK": "AMTK"}  # FRA reporting codes -> network owner codes
@@ -36,12 +38,14 @@ def match(points: Iterable[tuple], lines: Iterable[tuple], max_dist: float = MAX
     index = defaultdict(list)
     for key, lat, lon, rr in points:
         index[(math.floor(lon / CELL), math.floor(lat / CELL))].append((key, lat, lon, ALIASES.get(rr, rr)))
-    pad = max_dist / 80_000                  # degrees; generous for any US latitude
+    pad_y = max_dist / 110_540                 # degrees of latitude
     best: dict = {}
     for line_id, owner, division, subdivision, coords in lines:
         for a, b in zip(coords, coords[1:]):
-            x0, x1 = math.floor((min(a[0], b[0]) - pad) / CELL), math.floor((max(a[0], b[0]) + pad) / CELL)
-            y0, y1 = math.floor((min(a[1], b[1]) - pad) / CELL), math.floor((max(a[1], b[1]) + pad) / CELL)
+            # A degree of longitude shrinks towards the pole, so the east-west pad depends on latitude.
+            pad_x = max_dist / (111_320 * math.cos(math.radians(min(85.0, max(abs(a[1]), abs(b[1])) + pad_y))))
+            x0, x1 = math.floor((min(a[0], b[0]) - pad_x) / CELL), math.floor((max(a[0], b[0]) + pad_x) / CELL)
+            y0, y1 = math.floor((min(a[1], b[1]) - pad_y) / CELL), math.floor((max(a[1], b[1]) + pad_y) / CELL)
             for x in range(x0, x1 + 1):
                 for y in range(y0, y1 + 1):
                     for key, lat, lon, rr in index.get((x, y), ()):
@@ -75,7 +79,7 @@ def run(conn: psycopg.Connection) -> int:
                               nullif(payload->>'subdiv',''), payload->'coords' FROM raw.narn_lines""")
         found = match(points, cur)
     if not points or not found:
-        raise ValueError("no accidents or no rail lines loaded")
+        raise NotReady("no accidents or no rail lines loaded")
     conn.execute("TRUNCATE mart.accident_track")
     with conn.cursor() as cur, cur.copy(
             "COPY mart.accident_track (reportkey,line_id,owner,division,subdivision,dist_m,owner_matched,"

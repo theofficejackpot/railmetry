@@ -1,7 +1,11 @@
+import json
+
 import httpx
 import pytest
 
 from railkit import sections
+from railkit.cli import derived_steps
+from railkit.sources import DEFAULT
 from railkit.sources.base import SchemaDrift
 from railkit.sources.nws import NwsForecastLoader
 
@@ -51,3 +55,32 @@ def test_forecast_outage_keeps_the_previous_forecast(conn):
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(503)))
     with pytest.raises(SchemaDrift):
         NwsForecastLoader(delay=0).refresh(conn, client=client)
+
+
+def many_cells(conn, n):
+    cells = [[30, -90 - i, 30.5, -89.5 - i] for i in range(n)]
+    conn.execute("INSERT INTO mart.subdivision VALUES ('UP','X',1,1,1,'[]',%s)", (json.dumps(cells),))
+    conn.commit()
+
+
+def test_outage_gives_up_quickly(conn):
+    many_cells(conn, 200)
+    asked = []
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: asked.append(1) or httpx.Response(503)))
+    with pytest.raises(SchemaDrift, match="giving up"):
+        NwsForecastLoader(delay=0).refresh(conn, client=client)
+    assert len(asked) <= 40          # 10 cells, 3 tries each, not 600
+
+
+def test_garbled_reply_is_a_failure_not_a_skip(conn):
+    seed(conn)
+    sections.build(conn)
+    client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html>gateway</html>")))
+    with pytest.raises(SchemaDrift):
+        NwsForecastLoader(delay=0).refresh(conn, client=client)
+
+
+def test_only_the_requested_sources_trigger_rebuilds():
+    assert derived_steps(["nws_forecast"]) == []
+    assert derived_steps(["fra_accidents"]) == ["marts", "track"]
+    assert derived_steps(DEFAULT) == ["marts", "linkage", "track"]

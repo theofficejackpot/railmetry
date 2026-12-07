@@ -12,6 +12,8 @@ from collections import defaultdict
 
 import psycopg
 
+from railkit.sources.base import NotReady
+
 from railkit import trackmatch
 
 RAILROADS = ("BNSF", "UP", "CSXT", "NS")
@@ -47,7 +49,7 @@ def build(conn: psycopg.Connection) -> int:
         for lon, lat in coords:
             cells[key].setdefault((math.floor(lat), math.floor(lon)), (round(lat, 4), round(lon, 4)))
     if not miles:
-        raise ValueError("rail network not loaded")
+        raise NotReady("rail network not loaded")
     crossings = conn.execute(
         """SELECT crossing_id, latitude, longitude, railroad_code,
                   (coalesce(day_thru_trains,0) + coalesce(night_thru_trains,0))::float8

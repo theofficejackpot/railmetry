@@ -129,11 +129,12 @@ SANTA TERESA, NM|31.86|-106.70
 WEST COLTON, CA|34.07|-117.37")
 dwell_week <- max(dwell$period_start)
 # Latest week against the median of the year before it, the same "normal" as the Congestion page.
-now <- dwell |> group_by(railroad_mark, terminal = sub_measure) |>
+now <- dwell |> filter(!is.na(value)) |> group_by(railroad_mark, terminal = sub_measure) |>
   summarise(latest = value[which.max(period_start)], week = max(period_start),
             normal = median(value[period_start < max(period_start) & period_start >= max(period_start) - 367]),
+            history = sum(period_start < max(period_start) & period_start >= max(period_start) - 367),
             .groups = "drop") |>
-  filter(week == dwell_week) |> mutate(over = latest / normal - 1)
+  filter(week == dwell_week, history >= 40, normal > 0) |> mutate(over = latest / normal - 1)
 unplaced <- setdiff(now$terminal, places$terminal)
 terms <- inner_join(now, places, by = "terminal") |>
   transmute(r = railroad_mark, n = terminal, h = round(latest, 1), b = round(normal, 1),
@@ -198,7 +199,8 @@ cat('</div>\n')
 ```{r}
 #| results: asis
 #| eval: !expr "!have_map"
-cat("**Map not available yet.** Run `railkit refresh`, then render again.")
+cat("**Map not available yet.** Run `railkit refresh`, then render again.\n\n<style>#map-block { display: none; }</style>")
+unlink("map-data.js")   # never show an old map
 ```
 
 ```{=html}

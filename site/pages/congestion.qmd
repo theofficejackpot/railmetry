@@ -82,7 +82,14 @@ ind <- list(
 series_for <- function(rr, i) {
   d <- stb |> filter(railroad_mark == rr, measure == i$m)
   if (!is.null(i$s)) d <- filter(d, sub_measure == i$s)
-  d |> group_by(period_start) |> summarise(value = sum(value, na.rm = TRUE), .groups = "drop")
+  # Total only the categories reported throughout: STB added a ninth in 2020, which would otherwise
+  # look like a jump. A week missing one of them is left out, since a partial total looks like a fall.
+  d <- filter(d, !is.na(value))
+  weeks <- n_distinct(d$period_start)
+  steady <- d |> count(sub_measure) |> filter(n >= 0.95 * weeks) |> pull(sub_measure)
+  d |> filter(sub_measure %in% steady) |> group_by(period_start) |>
+    summarise(value = sum(value), k = n(), .groups = "drop") |>
+    filter(k == length(steady)) |> select(period_start, value)
 }
 pre <- bind_rows(lapply(names(ind), function(name) {
   i <- ind[[name]]

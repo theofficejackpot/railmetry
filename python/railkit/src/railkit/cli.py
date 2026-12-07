@@ -4,6 +4,18 @@ import sys
 
 from railkit import check_sources, db, linkage, sections, trackmatch
 from railkit.sources import DEFAULT, REGISTRY
+from railkit.sources.base import NotReady
+
+# Derived step -> the sources it is built from. A refresh runs a step only if one of them was asked for.
+DERIVED = {
+    "marts": {"fra_accidents", "fra_crossing_incidents", "fra_crossing_inventory", "fars_crashes"},
+    "linkage": {"fra_crossing_incidents", "fra_crossing_inventory", "fars_crashes"},
+    "track": {"fra_accidents", "narn_lines"},
+}
+
+
+def derived_steps(names) -> list[str]:
+    return [step for step, inputs in DERIVED.items() if inputs & set(names)]
 
 
 def main(argv=None) -> None:
@@ -43,32 +55,28 @@ def main(argv=None) -> None:
                 except Exception as e:
                     failed += 1
                     print(f"FAILED   {n}: {type(e).__name__}: {e}")
-            db.refresh_marts(conn)
-            # The linkage study derives from the marts, so it is rebuilt with them.
-            try:
-                print(f"ok       linkage: {linkage.run(conn, report=logging.info)} links")
-            except ValueError as e:      # not enough labelled data: not a refresh failure
-                conn.rollback()
-                print(f"SKIPPED  linkage: {e}")
-            except Exception as e:
-                conn.rollback()
-                failed += 1
-                print(f"FAILED   linkage: {type(e).__name__}: {e}")
-            try:
-                print(f"ok       track match: {trackmatch.run(conn)} accidents")
-            except ValueError as e:
-                conn.rollback()
-                print(f"SKIPPED  track match: {e}")
-            except Exception as e:
-                conn.rollback()
-                failed += 1
-                print(f"FAILED   track match: {type(e).__name__}: {e}")
+            steps = derived_steps(names)
+            if "marts" in steps:
+                db.refresh_marts(conn)
+            for step, label, run in (("linkage", "linkage", lambda: f"{linkage.run(conn, report=logging.info)} links"),
+                                     ("track", "track match", lambda: f"{trackmatch.run(conn)} accidents")):
+                if step not in steps:
+                    continue
+                try:
+                    print(f"ok       {label}: {run()}")
+                except NotReady as e:        # input not loaded: not a refresh failure
+                    conn.rollback()
+                    print(f"SKIPPED  {label}: {e}")
+                except Exception as e:
+                    conn.rollback()
+                    failed += 1
+                    print(f"FAILED   {label}: {type(e).__name__}: {e}")
             if not a.source or "all" in a.source:
                 try:
                     print(f"ok       subdivisions: {sections.build(conn)}")
                     res = REGISTRY["nws_forecast"].refresh(conn)
                     print(f"{res.status:8} nws_forecast: {res.rows} cells")
-                except ValueError as e:
+                except NotReady as e:
                     conn.rollback()
                     print(f"SKIPPED  weather watch: {e}")
                 except Exception as e:

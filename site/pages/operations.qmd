@@ -41,7 +41,7 @@ Which yards clogged, how long they took to recover, and whether anything warned 
 #| fig-height: 2
 #| fig-alt: "Number of yards well above their usual waiting time, by week."
 d |> filter(measure == "average_terminal_dwell_time", sub_measure != "System") |>
-  group_by(railroad_mark, sub_measure) |> mutate(high = value >= 1.2 * median(value)) |>
+  group_by(railroad_mark, sub_measure) |> filter(!is.na(value)) |> mutate(high = value >= 1.2 * median(value)) |>
   group_by(period_start) |> summarise(yards = sum(high)) |>
   ggplot(aes(period_start, yards)) + geom_area(fill = "#e08214", alpha = .8) + thumb
 ```

@@ -2,6 +2,9 @@
 # Re-render the Quarto site into the directory nginx serves. Renders to a temp dir first so a
 # failed render never leaves a half-built site live.
 set -euo pipefail
+# The weekly refresh, the daily weather job and a deploy all render here, so take turns.
+exec 9>/srv/railkit/render.lock
+flock -w 3600 9
 # Install the R package from this checkout so R code changes ship with each deploy.
 mkdir -p /srv/railkit/Rlib
 export R_LIBS=/srv/railkit/Rlib

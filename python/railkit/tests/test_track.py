@@ -1,4 +1,5 @@
 import httpx
+import pytest
 
 from railkit import trackmatch
 from railkit.sources.narn import NarnLinesLoader
@@ -36,3 +37,30 @@ def test_narn_loader_pages_by_objectid_and_splits_multilines(conn):
     res = NarnLinesLoader().refresh(conn, client=httpx.Client(transport=httpx.MockTransport(handler)))
     assert res.rows == 2
     assert conn.execute("SELECT DISTINCT owner, subdivision FROM clean.narn_lines").fetchone() == ("UP", "ENID")
+
+
+def test_line_just_inside_the_limit_is_found_far_north():
+    # North-south line about 480 m east of the point, across a grid-cell boundary, at high latitudes.
+    import math
+    for lat in (48.5, 64.5):
+        lon = -100.0001
+        line_lon = lon + 480 / (111_320 * math.cos(math.radians(lat)))
+        lines = [(1, "BNSF", None, "N", [[line_lon, lat - 0.005], [line_lon, lat + 0.005]])]
+        got = trackmatch.match([("a", lat, lon, "BNSF")], lines)
+        assert 470 < got["a"][1] < 490, lat
+
+
+def test_multi_part_line_shares_its_miles(conn):
+    def handler(request):
+        if not request.url.path.endswith("/query"):
+            return httpx.Response(200, json={"editingInfo": {"dataLastEditDate": 1}})
+        if not dict(request.url.params)["where"].endswith("OBJECTID>0"):
+            return httpx.Response(200, json={"features": []})
+        props = {"OBJECTID": 5, "FRAARCID": 9, "RROWNER1": "UP", "DIVISION": None, "SUBDIV": "ENID",
+                 "STATEAB": "OK", "MILES": 12.0}
+        geom = {"type": "MultiLineString", "coordinates": [[[-97, 36], [-97, 36.1]], [[-97, 36.2], [-97, 36.4]]]}
+        return httpx.Response(200, json={"features": [{"properties": props, "geometry": geom}]})
+
+    NarnLinesLoader().refresh(conn, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    miles = [float(r[0]) for r in conn.execute("SELECT miles FROM clean.narn_lines ORDER BY miles")]
+    assert miles == pytest.approx([4.0, 8.0])

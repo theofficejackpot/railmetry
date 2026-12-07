@@ -23,6 +23,10 @@ class SchemaDrift(RuntimeError):
     pass
 
 
+class NotReady(ValueError):
+    """An input has not been loaded yet. Callers may skip the step; any other error is a failure."""
+
+
 @dataclass
 class LoadResult:
     source: str
