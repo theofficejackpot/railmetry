@@ -118,22 +118,26 @@ def main(argv=None) -> None:
             s = allocator.run_allocator(conn)
             print(f"Persisted crossing_allocator run_id={s['run_id']} ({s['n_crossings']:,} crossings, "
                   f"{s['closure_eligible_crossings']:,} closure-eligible, {s['orphan_closure_pairs']:,} isolated pairs)")
-            print("\n=== Budget Frontier (25-yr discounted collisions prevented @ 3%) ===")
+            print("\n=== Modeled 25-yr PV Frontier & ACTUAL 2022-2025 Backtest ===")
             for f in s["frontier"]:
-                print(f"  ${f['budget_m']:3d}M | MIP={f['mip_prevented']:6.1f} ({f['mip_crossings']:4d} xings) | "
-                      f"Greedy={f['greedy_prevented']:6.1f} (gap={f['mip_vs_greedy_gap_pct']:.3f}%) | "
-                      f"Sec130={f['section130_prevented']:6.1f} (+{f['mip_gain_vs_sec130_pct']:.1f}%) | "
-                      f"ExpGates={f['exposure_gates_prevented']:6.1f}")
+                print(f"  ${f['budget_m']:3d}M | 25yr MIP={f['mip_prevented']:6.1f} (NoClose={f['noc_prevented']:6.1f}) "
+                      f"vs Sec130={f['section130_prevented']:6.1f} (+{f['mip_gain_vs_sec130_pct']:.1f}% / +{f['noc_gain_vs_sec130_pct']:.1f}%) "
+                      f"|| BT(22-25) MIP={f['bt_mip']:5.1f} (NoClose={f['bt_noc']:5.1f}) vs Sec130={f['bt_sec130']:5.1f} "
+                      f"(+{f['bt_mip_gain_vs_sec130_pct']:.1f}% / +{f['bt_noc_gain_vs_sec130_pct']:.1f}%)")
+            print("\n=== $100M Treatment Mix ===")
+            for m in s["treatment_mix"]:
+                if m["budget_m"] == 100:
+                    print(f"  {m['treatment']:15s} | {m['crossings']:4d} xings | ${m['spend_m']:6.2f}M | 25yr={m['prevented']:6.1f} | BT(22-25)={m['bt_prevented']:5.1f}")
             st = s["stability"]
-            print(f"\n=== Monte Carlo CMF Stability (${st['budget_m']}M, M={st['mc_draws']}) ===")
-            print(f"  25-yr prevented p05={st['prevented_p05']}, p50={st['prevented_p50']}, p95={st['prevented_p95']}")
-            print(f"  Selected in >=90% of scenarios: {st['selected_ge90pct']}/{st['headline_crossings']} "
-                  f"({st['selected_ge90pct_share']}%, {st['budget_share_ge90pct']}% of budget)")
-            ds = s["discount_sensitivity"]
-            print(f"\n=== Discount Rate Sensitivity (3% vs 7%) ===")
-            print(f"  3%: {ds['rate_3pct_prevented_pv']} ({ds['rate_3pct_crossings']} xings) | "
-                  f"7%: {ds['rate_7pct_prevented_pv']} ({ds['rate_7pct_crossings']} xings) | "
-                  f"crossing overlap={ds['crossing_overlap_pct']}%")
+            print(f"\n=== Fixed-Portfolio Uncertainty & Paired Gain (${st['budget_m']}M, M={st['mc_draws']}) ===")
+            print(f"  Fixed MIP 25-yr PV: point={st['fixed_pv_point']}, p05={st['fixed_pv_p05']}, p50={st['fixed_pv_p50']}, p95={st['fixed_pv_p95']}")
+            print(f"  Paired 25-yr gain (MIP - Sec130): p50={st['paired_pv_gain_p50']} (p05-p95: {st['paired_pv_gain_p05']}..{st['paired_pv_gain_p95']})")
+            print(f"  Paired 25-yr gain (NoClose - Sec130): p50={st['paired_noc_pv_gain_p50']} (p05-p95: {st['paired_noc_pv_gain_p05']}..{st['paired_noc_pv_gain_p95']})")
+            print(f"  ACTUAL 2022-2025 Backtest ($100M): MIP={st['bt_mip_point']} | NoClose={st['bt_noc_point']} | Sec130={st['bt_sec130_point']} | ExpGates={st['bt_exp_point']}")
+            print(f"    Paired CMF gain MIP vs Sec130: +{st['bt_gain_pct_p50']}% (p05-p95: +{st['bt_gain_pct_p05']}%..+{st['bt_gain_pct_p95']}%) | +{st['bt_gain_cmf_p50']} ({st['bt_gain_cmf_p05']}..{st['bt_gain_cmf_p95']})")
+            print(f"    Paired CMF gain NoClose vs Sec130: +{st['bt_noc_gain_pct_p50']}% (p05-p95: +{st['bt_noc_gain_pct_p05']}%..+{st['bt_noc_gain_pct_p95']}%)")
+            print(f"    Paired crossing bootstrap 95% CI (MIP - Sec130): [{st['bt_boot_diff_mip_lo']}, {st['bt_boot_diff_mip_hi']}] | (NoClose - Sec130): [{st['bt_boot_diff_noc_lo']}, {st['bt_boot_diff_noc_hi']}]")
+            print(f"  Selection stability (>=90% scenarios): {st['selected_ge90pct']}/{st['headline_crossings']} ({st['selected_ge90pct_share']}%, {st['budget_share_ge90pct']}% of budget)")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")

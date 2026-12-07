@@ -33,7 +33,7 @@ log = logging.getLogger("railmetry")
 EARTH_RADIUS_MI = 3958.8
 DEFAULT_HORIZON_YEARS = 25
 DEFAULT_DISCOUNT_RATE = 0.03
-DEFAULT_BUDGETS_M = (10, 25, 50, 100, 200, 350, 500)
+DEFAULT_BUDGETS_M = (5, 10, 25, 50, 75, 100, 200, 350, 500)
 
 
 def pv_factor(years: int = DEFAULT_HORIZON_YEARS, rate: float = DEFAULT_DISCOUNT_RATE) -> float:
@@ -178,6 +178,7 @@ def build_options(
     rate: float = DEFAULT_DISCOUNT_RATE,
     closure_max_aadt: float = 500.0,
     closure_max_mi: float = 0.5,
+    allow_closure: bool = True,
 ) -> tuple[list[tuple[int, str, float, float]], list[tuple[int, int]]]:
     """Build eligible (crossing_idx, treatment_code, lifecycle_cost_k, pv_collisions_prevented)
     options plus isolated closure-pair constraints (i, j) so a mutually-dependent pair cannot
@@ -210,21 +211,28 @@ def build_options(
             if near:
                 options.append((i, "preemption", costs["preemption"], lam * (1.0 - cmfs["preemption"]) * pvf))
 
-        if (not np.isnan(aadt[i])) and aadt[i] <= closure_max_aadt and nn_miles[i] <= closure_max_mi:
+        if allow_closure and (not np.isnan(aadt[i])) and aadt[i] <= closure_max_aadt and nn_miles[i] <= closure_max_mi:
             closure_eligible[i] = True
             options.append((i, "closure", costs["closure"], lam * (1.0 - cmfs["closure"]) * pvf))
 
     # Pairwise no-orphan closure guard: if i and j are each other's nearest neighbor and both
     # are closure-eligible, forbid closing both simultaneously.
     orphan_pairs: list[tuple[int, int]] = []
-    for i in range(n):
-        if not closure_eligible[i]:
-            continue
-        j = int(nn_idx[i])
-        if i < j and closure_eligible[j] and int(nn_idx[j]) == i:
-            orphan_pairs.append((i, j))
+    if allow_closure:
+        for i in range(n):
+            if not closure_eligible[i]:
+                continue
+            j = int(nn_idx[i])
+            if i < j and closure_eligible[j] and int(nn_idx[j]) == i:
+                orphan_pairs.append((i, j))
 
     return options, orphan_pairs
+
+
+def eval_portfolio(chosen: dict[int, str], counts_or_rates: np.ndarray,
+                   cmfs: dict[str, float], scale: float = 1.0) -> float:
+    """Evaluate a fixed portfolio {crossing_idx: treatment_code} against any count/rate vector."""
+    return float(sum(counts_or_rates[i] * (1.0 - cmfs[code]) * scale for i, code in chosen.items()))
 
 
 def solve_mckp_greedy(
@@ -496,53 +504,120 @@ def run_allocator(
 
     # 2. Nearest neighbor distances for closure eligibility + build eligible treatment options
     nn_miles, nn_idx = nearest_neighbor_miles(lat, lon)
-    options, orphan_pairs = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx)
+    options, orphan_pairs = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, allow_closure=True)
+    options_noc, _ = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, allow_closure=False)
     closure_elig_n = sum(1 for _, c, _, _ in options if c == "closure")
     log.info("allocator: %d crossings, %d options, %d closure-eligible, %d isolated pairs",
              n, len(options), closure_elig_n, len(orphan_pairs))
 
-    # 3. Budget frontier: Exact HiGHS MIP vs Greedy vs Section-130/USDOT-style vs Exposure-only Gates
+    # Pre-draw M paired CMF scenarios (Triangular centered at published point CMF) so every
+    # fixed portfolio is evaluated under the EXACT SAME uncertainty draws (no optimizer's curse).
+    rng = np.random.default_rng(seed)
+    point_cmfs = {code: t.cmf for code, t in TREATMENTS.items()}
+    cmf_draws: list[dict[str, float]] = [
+        {
+            code: (0.0 if t.cmf_lo == t.cmf_hi else float(rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
+            for code, t in TREATMENTS.items()
+        }
+        for _ in range(mc_draws)
+    ]
+    pvf = pv_factor(DEFAULT_HORIZON_YEARS, DEFAULT_DISCOUNT_RATE)
+
+    # 3. Budget frontier: Exact MIP (with & without closures) vs Greedy vs Section-130 vs Exposure Gates
+    #    Each fixed portfolio is scored BOTH on:
+    #      (a) 25-yr discounted modeled collisions prevented (with paired fixed-portfolio CMF p05-p95)
+    #      (b) ACTUAL observed 2022-2025 collisions prevented (non-circular backtest!)
     exp_score = np.maximum(np.nan_to_num(trains, nan=0.0), 0.0) * np.maximum(np.nan_to_num(aadt, nan=0.0), 0.0)
     sec130_score = usdot_style_hazard_score(trains, aadt, wd_codes, y_train)
 
     frontier: list[dict] = []
     treatment_mix: list[dict] = []
     headline_chosen: dict[int, str] = {}
+    headline_noc_chosen: dict[int, str] = {}
+    headline_sec130_chosen: dict[int, str] = {}
+    headline_exp_chosen: dict[int, str] = {}
     headline_cost = 0.0
     headline_ben = 0.0
+
+    opt_lookup = {(i, c): (cost, ben) for i, c, cost, ben in options}
 
     for bm in budgets_m:
         bk = float(bm) * 1000.0  # $M -> $K
         mip_ch, mip_cost, mip_ben = solve_mckp_mip(options, bk, orphan_pairs)
+        noc_ch, noc_cost, noc_ben = solve_mckp_mip(options_noc, bk, ())
         gr_ch, gr_cost, gr_ben = solve_mckp_greedy(options, bk, orphan_pairs)
         s130_ch, s130_cost, s130_ben = solve_rank_gates_baseline(sec130_score, options, bk)
         exp_ch, exp_cost, exp_ben = solve_rank_gates_baseline(exp_score, options, bk)
+
+        # Fixed-portfolio paired CMF uncertainty (modeled 25-yr PV)
+        mip_mc  = np.array([eval_portfolio(mip_ch,  lam_eb, d, pvf) for d in cmf_draws])
+        noc_mc  = np.array([eval_portfolio(noc_ch,  lam_eb, d, pvf) for d in cmf_draws])
+        s130_mc = np.array([eval_portfolio(s130_ch, lam_eb, d, pvf) for d in cmf_draws])
+        exp_mc  = np.array([eval_portfolio(exp_ch,  lam_eb, d, pvf) for d in cmf_draws])
+
+        # ACTUAL 2022-2025 held-out collision backtest (non-circular!)
+        bt_mip  = eval_portfolio(mip_ch,  y_test, point_cmfs, 1.0)
+        bt_noc  = eval_portfolio(noc_ch,  y_test, point_cmfs, 1.0)
+        bt_s130 = eval_portfolio(s130_ch, y_test, point_cmfs, 1.0)
+        bt_exp  = eval_portfolio(exp_ch,  y_test, point_cmfs, 1.0)
+
+        bt_mip_mc  = np.array([eval_portfolio(mip_ch,  y_test, d, 1.0) for d in cmf_draws])
+        bt_noc_mc  = np.array([eval_portfolio(noc_ch,  y_test, d, 1.0) for d in cmf_draws])
+        bt_s130_mc = np.array([eval_portfolio(s130_ch, y_test, d, 1.0) for d in cmf_draws])
+        bt_exp_mc  = np.array([eval_portfolio(exp_ch,  y_test, d, 1.0) for d in cmf_draws])
 
         gap_pct = 100.0 * (mip_ben - gr_ben) / max(mip_ben, 1e-9)
         frontier.append({
             "budget_m": bm,
             "mip_prevented": round(mip_ben, 2),
+            "mip_p05": round(float(np.percentile(mip_mc, 5)), 1),
+            "mip_p95": round(float(np.percentile(mip_mc, 95)), 1),
             "mip_crossings": len(mip_ch),
             "mip_spent_m": round(mip_cost / 1000.0, 2),
+            "noc_prevented": round(noc_ben, 2),
+            "noc_p05": round(float(np.percentile(noc_mc, 5)), 1),
+            "noc_p95": round(float(np.percentile(noc_mc, 95)), 1),
+            "noc_crossings": len(noc_ch),
             "greedy_prevented": round(gr_ben, 2),
             "mip_vs_greedy_gap_pct": round(gap_pct, 4),
             "section130_prevented": round(s130_ben, 2),
+            "section130_p05": round(float(np.percentile(s130_mc, 5)), 1),
+            "section130_p95": round(float(np.percentile(s130_mc, 95)), 1),
             "section130_crossings": len(s130_ch),
             "exposure_gates_prevented": round(exp_ben, 2),
+            "exposure_p05": round(float(np.percentile(exp_mc, 5)), 1),
+            "exposure_p95": round(float(np.percentile(exp_mc, 95)), 1),
             "exposure_gates_crossings": len(exp_ch),
             "mip_gain_vs_sec130_pct": round(100.0 * (mip_ben / max(s130_ben, 1e-9) - 1.0), 1),
+            "noc_gain_vs_sec130_pct": round(100.0 * (noc_ben / max(s130_ben, 1e-9) - 1.0), 1),
+            # Actual 2022-2025 held-out backtest metrics
+            "bt_mip": round(bt_mip, 2),
+            "bt_mip_p05": round(float(np.percentile(bt_mip_mc, 5)), 1),
+            "bt_mip_p95": round(float(np.percentile(bt_mip_mc, 95)), 1),
+            "bt_noc": round(bt_noc, 2),
+            "bt_noc_p05": round(float(np.percentile(bt_noc_mc, 5)), 1),
+            "bt_noc_p95": round(float(np.percentile(bt_noc_mc, 95)), 1),
+            "bt_sec130": round(bt_s130, 2),
+            "bt_sec130_p05": round(float(np.percentile(bt_s130_mc, 5)), 1),
+            "bt_sec130_p95": round(float(np.percentile(bt_s130_mc, 95)), 1),
+            "bt_exp": round(bt_exp, 2),
+            "bt_exp_p05": round(float(np.percentile(bt_exp_mc, 5)), 1),
+            "bt_exp_p95": round(float(np.percentile(bt_exp_mc, 95)), 1),
+            "bt_mip_gain_vs_sec130_pct": round(100.0 * (bt_mip / max(bt_s130, 1e-9) - 1.0), 1),
+            "bt_noc_gain_vs_sec130_pct": round(100.0 * (bt_noc / max(bt_s130, 1e-9) - 1.0), 1),
         })
 
-        # Treatment mix at each budget
-        opt_lookup = {(i, c): (cost, ben) for i, c, cost, ben in options}
+        # Treatment mix at each budget (full MIP)
         counts_t: dict[str, int] = {}
         spend_t: dict[str, float] = {}
         ben_t: dict[str, float] = {}
+        bt_t: dict[str, float] = {}
         for i, code in mip_ch.items():
             cost, ben = opt_lookup[(i, code)]
             counts_t[code] = counts_t.get(code, 0) + 1
             spend_t[code] = spend_t.get(code, 0.0) + cost
             ben_t[code] = ben_t.get(code, 0.0) + ben
+            bt_t[code] = bt_t.get(code, 0.0) + y_test[i] * (1.0 - point_cmfs[code])
         for code in TREATMENTS:
             if counts_t.get(code, 0) > 0:
                 treatment_mix.append({
@@ -550,13 +625,16 @@ def run_allocator(
                     "crossings": counts_t[code],
                     "spend_m": round(spend_t[code] / 1000.0, 2),
                     "prevented": round(ben_t[code], 2),
+                    "bt_prevented": round(bt_t[code], 2),
                 })
 
         if bm == headline_budget_m:
             headline_chosen, headline_cost, headline_ben = mip_ch, mip_cost, mip_ben
+            headline_noc_chosen = noc_ch
+            headline_sec130_chosen = s130_ch
+            headline_exp_chosen = exp_ch
 
     # 4. Aggregate rollups at headline budget (by state and existing warning device — no crossing IDs)
-    opt_lookup = {(i, c): (cost, ben) for i, c, cost, ben in options}
     by_state: dict[str, dict] = {}
     by_device: dict[str, dict] = {}
     for i, code in headline_chosen.items():
@@ -589,20 +667,40 @@ def run_allocator(
         "crossing_overlap_pct": round(100.0 * overlap_3_7, 1),
     }
 
-    # 6. Monte Carlo CMF uncertainty & portfolio stability (M draws at headline budget)
-    rng = np.random.default_rng(seed)
+    # 6. Paired Monte Carlo uncertainty (FIXED portfolios under identical 200 CMF draws — no
+    #    optimizer's curse!) + separate re-optimization strictly for selection stability!
+    fixed_mip_pv  = np.array([eval_portfolio(headline_chosen,        lam_eb, d, pvf) for d in cmf_draws])
+    fixed_noc_pv  = np.array([eval_portfolio(headline_noc_chosen,    lam_eb, d, pvf) for d in cmf_draws])
+    fixed_s130_pv = np.array([eval_portfolio(headline_sec130_chosen, lam_eb, d, pvf) for d in cmf_draws])
+    diff_mip_s130_pv = fixed_mip_pv - fixed_s130_pv
+    diff_noc_s130_pv = fixed_noc_pv - fixed_s130_pv
+
+    fixed_mip_bt  = np.array([eval_portfolio(headline_chosen,        y_test, d, 1.0) for d in cmf_draws])
+    fixed_noc_bt  = np.array([eval_portfolio(headline_noc_chosen,    y_test, d, 1.0) for d in cmf_draws])
+    fixed_s130_bt = np.array([eval_portfolio(headline_sec130_chosen, y_test, d, 1.0) for d in cmf_draws])
+    diff_mip_s130_bt = fixed_mip_bt - fixed_s130_bt
+    diff_noc_s130_bt = fixed_noc_bt - fixed_s130_bt
+    pct_mip_s130_bt  = 100.0 * (fixed_mip_bt / np.maximum(fixed_s130_bt, 1e-9) - 1.0)
+    pct_noc_s130_bt  = 100.0 * (fixed_noc_bt / np.maximum(fixed_s130_bt, 1e-9) - 1.0)
+
+    # Paired crossing bootstrap on the 2022-2025 actual-collisions backtest (B = 500)
+    bt_vec_mip  = np.array([y_test[i] * (1.0 - point_cmfs[headline_chosen[i]]) if i in headline_chosen else 0.0 for i in range(n)])
+    bt_vec_noc  = np.array([y_test[i] * (1.0 - point_cmfs[headline_noc_chosen[i]]) if i in headline_noc_chosen else 0.0 for i in range(n)])
+    bt_vec_s130 = np.array([y_test[i] * (1.0 - point_cmfs[headline_sec130_chosen[i]]) if i in headline_sec130_chosen else 0.0 for i in range(n)])
+    bt_boot_diff_mip = []
+    bt_boot_diff_noc = []
+    for _ in range(500):
+        w_b = rng.multinomial(n, np.full(n, 1.0 / n))
+        bt_boot_diff_mip.append(float(np.dot(w_b, bt_vec_mip - bt_vec_s130)))
+        bt_boot_diff_noc.append(float(np.dot(w_b, bt_vec_noc - bt_vec_s130)))
+
+    # Re-optimize across the same 200 CMF draws strictly to measure selection stability
     bk_head = float(headline_budget_m) * 1000.0
-    mc_bens: list[float] = []
     sel_freq: dict[int, int] = {}
     same_treat_freq: dict[tuple[int, str], int] = {}
-    for _ in range(mc_draws):
-        cmf_draw = {
-            code: (0.0 if t.cmf_lo == t.cmf_hi else float(rng.uniform(t.cmf_lo, t.cmf_hi)))
-            for code, t in TREATMENTS.items()
-        }
+    for cmf_draw in cmf_draws:
         mc_opts, _ = build_options(lam_eb, wd_codes, hwy_near, aadt, nn_miles, nn_idx, cmf_override=cmf_draw)
-        mc_ch, _, mc_ben = solve_mckp_greedy(mc_opts, bk_head, orphan_pairs)
-        mc_bens.append(mc_ben)
+        mc_ch, _, _ = solve_mckp_greedy(mc_opts, bk_head, orphan_pairs)
         for i, code in mc_ch.items():
             sel_freq[i] = sel_freq.get(i, 0) + 1
             same_treat_freq[(i, code)] = same_treat_freq.get((i, code), 0) + 1
@@ -615,9 +713,36 @@ def run_allocator(
     stability = {
         "budget_m": headline_budget_m,
         "mc_draws": mc_draws,
-        "prevented_p05": round(float(np.percentile(mc_bens, 5)), 1),
-        "prevented_p50": round(float(np.percentile(mc_bens, 50)), 1),
-        "prevented_p95": round(float(np.percentile(mc_bens, 95)), 1),
+        # Fixed-portfolio evaluated under uncertainty (no optimizer's curse)
+        "fixed_pv_point": round(headline_ben, 1),
+        "fixed_pv_p05": round(float(np.percentile(fixed_mip_pv, 5)), 1),
+        "fixed_pv_p50": round(float(np.percentile(fixed_mip_pv, 50)), 1),
+        "fixed_pv_p95": round(float(np.percentile(fixed_mip_pv, 95)), 1),
+        "paired_pv_gain_p05": round(float(np.percentile(diff_mip_s130_pv, 5)), 1),
+        "paired_pv_gain_p50": round(float(np.percentile(diff_mip_s130_pv, 50)), 1),
+        "paired_pv_gain_p95": round(float(np.percentile(diff_mip_s130_pv, 95)), 1),
+        "paired_noc_pv_gain_p05": round(float(np.percentile(diff_noc_s130_pv, 5)), 1),
+        "paired_noc_pv_gain_p50": round(float(np.percentile(diff_noc_s130_pv, 50)), 1),
+        "paired_noc_pv_gain_p95": round(float(np.percentile(diff_noc_s130_pv, 95)), 1),
+        # Actual 2022-2025 held-out backtest at headline budget (paired CMF + paired crossing bootstrap)
+        "bt_mip_point": round(float(np.sum(bt_vec_mip)), 1),
+        "bt_noc_point": round(float(np.sum(bt_vec_noc)), 1),
+        "bt_sec130_point": round(float(np.sum(bt_vec_s130)), 1),
+        "bt_exp_point": round(eval_portfolio(headline_exp_chosen, y_test, point_cmfs, 1.0), 1),
+        "bt_gain_cmf_p05": round(float(np.percentile(diff_mip_s130_bt, 5)), 1),
+        "bt_gain_cmf_p50": round(float(np.percentile(diff_mip_s130_bt, 50)), 1),
+        "bt_gain_cmf_p95": round(float(np.percentile(diff_mip_s130_bt, 95)), 1),
+        "bt_gain_pct_p05": round(float(np.percentile(pct_mip_s130_bt, 5)), 1),
+        "bt_gain_pct_p50": round(float(np.percentile(pct_mip_s130_bt, 50)), 1),
+        "bt_gain_pct_p95": round(float(np.percentile(pct_mip_s130_bt, 95)), 1),
+        "bt_noc_gain_pct_p05": round(float(np.percentile(pct_noc_s130_bt, 5)), 1),
+        "bt_noc_gain_pct_p50": round(float(np.percentile(pct_noc_s130_bt, 50)), 1),
+        "bt_noc_gain_pct_p95": round(float(np.percentile(pct_noc_s130_bt, 95)), 1),
+        "bt_boot_diff_mip_lo": round(float(np.percentile(bt_boot_diff_mip, 2.5)), 1),
+        "bt_boot_diff_mip_hi": round(float(np.percentile(bt_boot_diff_mip, 97.5)), 1),
+        "bt_boot_diff_noc_lo": round(float(np.percentile(bt_boot_diff_noc, 2.5)), 1),
+        "bt_boot_diff_noc_hi": round(float(np.percentile(bt_boot_diff_noc, 97.5)), 1),
+        # Selection stability under re-optimization
         "headline_crossings": len(headline_chosen),
         "selected_ge90pct": len(stable_90),
         "selected_ge90pct_share": round(100.0 * len(stable_90) / max(len(headline_chosen), 1), 1),
