@@ -10,6 +10,8 @@ website:
         text: Dashboard
       - href: pages/service-pulse.qmd
         text: Rail Service Pulse
+      - href: pages/backtest.qmd
+        text: Backtest
       - href: pages/crossing-risk.qmd
         text: Crossing Risk
       - href: pages/fars-fra-linkage.qmd

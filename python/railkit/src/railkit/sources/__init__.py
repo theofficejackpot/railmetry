@@ -3,6 +3,7 @@ from railkit.sources.socrata import SocrataLoader
 from railkit.sources.fars import FarsLoader
 from railkit.sources.fema import FemaLoader
 from railkit.sources.stb import StbEp724Loader
+from railkit.sources.stb_filings import StbFilingsLoader
 
 REGISTRY: dict[str, Loader] = {
     l.name: l
@@ -31,6 +32,7 @@ REGISTRY: dict[str, Loader] = {
                     "revisiondate"],
         ),
         StbEp724Loader(),
+        StbFilingsLoader(),
         FemaLoader(),
         FarsLoader(),
     )

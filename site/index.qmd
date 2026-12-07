@@ -144,6 +144,7 @@ ev$capture |>
 | Module | Status |
 |---|---|
 | [Rail Service Pulse](pages/service-pulse.qmd) | Live |
+| [Backtest](pages/backtest.qmd) | Live |
 | [Crossing Risk](pages/crossing-risk.qmd) | Live (interactive map next) |
 | [FARS-FRA linkage](pages/fars-fra-linkage.qmd) | Live |
 | Hazmat and weather models | Planned |

@@ -1,0 +1,204 @@
+---
+title: "Backtest"
+---
+
+If you had stood at each week in the past with only what had been filed by then, how good would
+your forecasts and alerts have been? This page replays weekly train speed and terminal dwell for
+five Class I railroads, the same way a trading strategy is tested on price history.
+
+```{r}
+#| label: setup
+library(railkit); library(dplyr); library(ggplot2)
+con <- rk_connect()
+rrs <- c("BNSF", "UP", "CSXT", "NS", "CN")
+measures <- c("average_train_speed", "average_terminal_dwell_time")
+now <- read_stb(con) |>
+  filter(sub_measure == "System", railroad_mark %in% rrs, measure %in% measures) |>
+  select(railroad_mark, measure, period_start, value) |> collect()
+filed <- DBI::dbGetQuery(con, "
+  SELECT DISTINCT ON (railroad_mark, week_began)
+         railroad_mark, week_began AS period_start, system_speed_mph, system_dwell_hours
+    FROM clean.stb_filings ORDER BY railroad_mark, week_began, filing_date")
+DBI::dbDisconnect(con)
+have <- nrow(filed) > 0
+lab <- c(average_train_speed = "Train speed (mph)", average_terminal_dwell_time = "Terminal dwell (hours)")
+mlab <- c(last_value = "Same as this week", avg_8wk = "8-week average",
+          last_year = "Same week last year", stl_ets = "Model (STL + ETS)")
+```
+
+```{r}
+#| results: asis
+#| eval: !expr "!have"
+cat("**No weekly filings loaded yet.** Run `railkit refresh --source stb_filings`, then render again.")
+knitr::knit_exit()
+```
+
+```{r}
+#| label: run
+filed_long <- bind_rows(
+  transmute(filed, railroad_mark, period_start, measure = "average_train_speed", value = system_speed_mph),
+  transmute(filed, railroad_mark, period_start, measure = "average_terminal_dwell_time", value = system_dwell_hours))
+series <- expand.grid(railroad_mark = rrs, measure = measures, stringsAsFactors = FALSE)
+runs <- lapply(seq_len(nrow(series)), function(i) {
+  key <- series[i, ]
+  known <- filter(filed_long, railroad_mark == key$railroad_mark, measure == key$measure) |>
+    arrange(period_start)
+  actual <- filter(now, railroad_mark == key$railroad_mark, measure == key$measure)
+  bt <- rk_backtest_forecasts(known, actual)
+  list(key = key, known = known, actual = actual,
+       forecasts = cbind(key, bt$forecasts, row.names = NULL), flags = bt$flags)
+})
+fc <- bind_rows(lapply(runs, `[[`, "forecasts"))
+scores <- rk_score_forecasts(fc, by = "measure")
+```
+
+## The rules of the game
+
+- **Inputs** are the figures in each railroad's own weekly filing
+  (`r format(min(filed$period_start), "%b %Y")` to `r format(max(filed$period_start), "%b %Y")`).
+- **Outcomes** are scored against today's published figures.
+- At each week the model is refitted from scratch on earlier weeks only. Forecasting starts after
+  about two years of history, in `r format(min(fc$origin), "%B %Y")`.
+
+## Do filed numbers match today's?
+
+```{r}
+cmp <- inner_join(filed_long, now, by = c("railroad_mark", "measure", "period_start"),
+                  suffix = c("_filed", "_now")) |>
+  filter(!is.na(value_filed), !is.na(value_now)) |>
+  mutate(gap = abs(value_filed - value_now), differs = gap > 0.051)
+cmp |> group_by(Railroad = railroad_mark) |>
+  summarise(`Values compared` = n(), `Differ` = sum(differs),
+            `Share` = paste0(round(100 * mean(differs), 1), "%"),
+            `Typical gap when different` = ifelse(any(differs), sprintf("%.2f", median(gap[differs])), "-"),
+            .groups = "drop") |> knitr::kable()
+```
+
+A difference means the spreadsheet and today's dataset disagree. That can be a later correction,
+rounding, or a different definition; these tables cannot say which. STB could also have replaced a
+spreadsheet after it was first filed, which would not show here.
+
+## Forecasts: does the model beat doing nothing clever?
+
+**Skill** is the improvement over "same as this week". Zero means no better; negative means worse.
+
+```{r}
+#| label: fig-skill
+#| fig-height: 4
+scores |> filter(method != "last_value") |>
+  mutate(Method = mlab[method], horizon = factor(horizon)) |>
+  ggplot(aes(horizon, skill, fill = Method)) + geom_col(position = "dodge") +
+  geom_hline(yintercept = 0) + facet_wrap(~ lab[measure]) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Weeks ahead", y = "Skill vs. same as this week", fill = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+```{r}
+scores |>
+  mutate(Method = mlab[method]) |>
+  transmute(Measure = lab[measure], `Weeks ahead` = horizon, Method,
+            `Average miss` = round(mae, 2), Skill = paste0(round(100 * skill), "%"),
+            `Cases` = n) |>
+  arrange(Measure, `Weeks ahead`, `Average miss`) |> knitr::kable()
+```
+
+```{r}
+#| results: asis
+model <- filter(scores, method == "stl_ets")
+simple <- filter(scores, method != "stl_ets") |> group_by(measure, horizon) |> summarise(best = min(mae), .groups = "drop")
+m <- inner_join(model, simple, by = c("measure", "horizon"))
+wins <- sum(m$mae < m$best)
+edge <- 100 * (1 - m$mae / m$best)          # positive: model's miss is smaller than the best simple rule
+short <- m$horizon == min(m$horizon)
+cat("**Verdict.** The model had the smallest average miss in **", wins, " of ", nrow(m),
+    "** measure-and-horizon tests, but the margins matter: against the best simple rule in each test it ranged from ",
+    round(max(edge)), "% better to ", round(-min(edge)), "% worse, with a typical (median) difference of ",
+    sprintf("%+.0f", median(edge)), "%. ",
+    if (all(edge[short] < 0)) "One week ahead, a simple rule beat it for both speed and dwell. " else "",
+    "Its 80% interval contained the actual value ", round(100 * mean(model$coverage80)),
+    "% of the time", if (mean(model$coverage80) < 0.75) ", so the intervals are too narrow."
+    else if (mean(model$coverage80) > 0.85) ", so the intervals are wider than needed."
+    else ", close to what it claims.", sep = "")
+```
+
+### Replay: terminal dwell, forecast four weeks earlier
+
+```{r}
+#| fig-height: 7
+fc |> filter(measure == "average_terminal_dwell_time", horizon == 4, method == "stl_ets") |>
+  mutate(week = origin + 28) |>
+  ggplot(aes(week)) +
+  geom_ribbon(aes(ymin = lo80, ymax = hi80), fill = "steelblue", alpha = .25) +
+  geom_line(aes(y = forecast), colour = "steelblue") +
+  geom_line(aes(y = actual)) +
+  facet_wrap(~ railroad_mark, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = "Hours (black: actual, blue: forecast and 80% range)") + theme_minimal()
+```
+
+## Alerts: when a rule fired, did the problem last?
+
+An alert **holds** if the next 4 weeks still average at least 5% worse than the 8 weeks before it.
+The **base rate** is how often any week passes that test. A rule that does not beat the base rate
+is telling you nothing.
+
+```{r}
+rules <- c("5% worse than 8-week average", "10% worse than 8-week average",
+           "15% worse than 8-week average", "Unusual week (Service Pulse method)")
+alerts <- bind_rows(lapply(runs, function(r) {
+  worse <- if (r$key$measure == "average_train_speed") "down" else "up"
+  # Same weeks for every rule: those where the point-in-time unusual-week test exists.
+  df <- r$known |> filter(!is.na(value), period_start >= min(r$flags$period_start) - 56)
+  z <- r$flags$z[match(df$period_start, r$flags$period_start)]
+  unusual <- !is.na(z) & (if (worse == "up") z > 3.5 else z < -3.5)
+  flags <- c(lapply(c(.05, .10, .15), function(t) rk_rule_change(df, t, worse)), list(unusual))
+  bind_rows(Map(function(name, flag) {
+    flag[df$period_start < min(r$flags$period_start)] <- FALSE
+    cbind(r$key, rule = name, rk_score_alerts(df, flag, worse, actual = r$actual))
+  }, rules, flags))
+}))
+summ <- alerts |> group_by(measure, rule) |>
+  summarise(alerts = sum(alerts), hits = sum(hits), base = sum(base_hits) / sum(weeks_tested),
+            years = sum(weeks_tested) / 52, .groups = "drop")
+summ |> arrange(measure, match(rule, rules)) |>
+  transmute(Measure = lab[measure], Rule = rule, Alerts = alerts,
+            `Per railroad per year` = round(alerts / years, 1),
+            `Held` = ifelse(alerts > 0, paste0(round(100 * hits / alerts), "%"), "-"),
+            `Base rate` = paste0(round(100 * base), "%")) |> knitr::kable()
+```
+
+```{r}
+#| results: asis
+r <- filter(summ, alerts >= 20) |> mutate(rate = hits / alerts)
+cat("Among rules with at least 20 alerts, the problem lasted after **", round(100 * min(r$rate)), "% to ",
+    round(100 * max(r$rate)), "%** of alerts, against a base rate of ", round(100 * min(r$base)), "% to ",
+    round(100 * max(r$base)), "%. ",
+    if (all(r$rate > r$base)) "So an alert is informative" else "So not every rule is informative",
+    if (max(r$rate) <= 0.5) ", but at least half of alerts still fade on their own." else ".", sep = "")
+```
+
+With only a handful of alerts, a hit rate is mostly noise: 3 of 5 and 30 of 50 are not equally
+convincing.
+
+## Try your own rule
+
+A rule is any true/false value per week, built from that week and earlier ones. The R package
+scores it the same way:
+
+```r
+library(railkit); library(dplyr)
+bnsf <- read_stb(rk_connect()) |>
+  filter(railroad_mark == "BNSF", sub_measure == "System",
+         measure == "average_terminal_dwell_time") |>
+  collect() |> arrange(period_start)
+rk_score_alerts(bnsf, rk_rule_change(bnsf, threshold = 0.08, direction = "up"), direction = "up")
+```
+
+## Limits
+
+- Today's choice of method and thresholds was made knowing the whole history. A backtest cannot
+  remove that hindsight; only results on weeks yet to come can.
+- Trying many rules and keeping the best one will find something that looks good by luck.
+- Filings before spring 2017 use an older form with no system speed figure, and most earlier ones
+  are PDFs, so the replay starts in 2017.
+- A weekly figure is filed several days after the week ends, so a real alert would arrive that late.

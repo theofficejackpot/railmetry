@@ -30,6 +30,7 @@ Full plan and verified source table: `docs/PLAN.md`. Update phase status there a
 ## Data gotchas (details in docs/PLAN.md)
 - Socrata: use `/resource/<id>.json`, never `/api/views/.../rows.csv` (sunset 2026-12-22). Nulls are omitted from JSON.
 - STB EP 724: portal `opendata.stb.gov` (beta); legacy xlsx ends 2026-12-31.
+- STB weekly filings (`stb_filings`): incremental, links read from the stb.gov Rail Service Data page; `--force` re-parses stored sheets without downloading. Backtests must use only weeks <= the decision week.
 - Form 54 lat/lon on ~32% of rows. Crossing inventory has current values only; filter `is_open`.
 - FARS `RAIL` holds the 7-char crossing ID (populated only on crossing crashes, ~0.4%). Bulk zips load for 2015-2024; CrashAPI blocks bots.
 - FRA Form 57 `statecode` is often missing on recent rows: link by location, not state.

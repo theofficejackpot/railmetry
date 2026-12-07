@@ -67,6 +67,7 @@ All US-government, no key needed for small pulls. Use Socrata `/resource/<id>.js
 | FRA Form 71 crossing inventory | `m2f8-22s6` (current, decoded); `xp92-5xme` raw codes; `vhwz-raag` = 5M-row revision history, don't use for current state | 438,970 rows; **242,715 open** (`crossingclosed='No'`), 242,051 with lat/lon, 160,736 with AADT | text-typed numerics; sentinel 1970-01-01 dates; trains/day from `totaldaylightthrutrains`, `totalnighttimethrutrains`, `movementsperday`; inventory holds current values only |
 | STB EP 724 | opendata.stb.gov Opendatasoft API, dataset `ep724-public-data` | 1.49M rows long format, weekly, 2017-2026; 5,000 req/day | legacy consolidated xlsx **discontinued after 2026-12-31**; portal is beta, license page 404; CPKC restatement and CSXT Oct 27-29 2026 gap; portal has NO amendment flag (verified); loader warns on duplicate keys |
 | BTS NARN lines | ArcGIS FeatureServer `NTAD_North_American_Rail_Network_Lines/0` (services.arcgis.com/xOi1kZaI0eWDREZv) | 302,774 polylines, max 2000/page | includes Canada/Mexico; no traffic density; yards + nodes layers exist |
+| STB weekly filings | spreadsheet links on stb.gov/reports-data/rail-service-data | one file per railroad per week; five railroads from 2017 | values as filed, used for backtests; no API, so links are read from the page; mostly PDF before 2017 |
 | BTS freight indicators | data.bts.gov `y5ut-ibwt` | 27,335 rows, updated 2026-12-01 | mostly re-publishes STB series; low priority |
 | FEMA declarations | `https://www.fema.gov/api/open/v2/DisasterDeclarationsSummaries` | ~70.7K rows, OData paging | one row per county/disaster; `hash` for change detection |
 | NOAA Storm Events | ncei.noaa.gov/pub/data/swdi/stormevents/csvfiles/ | yearly gz CSV | take newest `cYYYYMMDD` per year; county FIPS only if `CZ_TYPE='C'`; sparse lat/lon |
@@ -81,7 +82,8 @@ All US-government, no key needed for small pulls. Use Socrata `/resource/<id>.js
 
 ## Status (2026-12-06)
 Phase 1 done locally (droplet not yet provisioned). Phase 2 done. Phase 3 done except the Shiny
-explorer and PMTiles layer. Phase 6 done. Phases 4, 5, 7 not started. Sources still only probed,
+explorer and PMTiles layer. Phase 6 done. A walk-forward backtest of service forecasts and alert rules
+(STB weekly filings, 2017 on) was added to Phase 2. Phases 4, 5, 7 not started. Sources still only probed,
 not loaded: NARN, NOAA Storm Events / AORC, STB waybill, Amtrak, eCFR.
 
 ## Phases 2-7 (outline)

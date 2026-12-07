@@ -12,6 +12,7 @@
 5. GitHub repo secrets: `DEPLOY_SSH_KEY`, `DEPLOY_HOST`, `DEPLOY_KNOWN_HOSTS` (`ssh-keyscan -H host`).
 6. Put `SOCRATA_APP_TOKEN` (and optional `ALERT_URL`, `RAILKIT_BACKUP_REMOTE`) in `/etc/railkit/env` (chmod 600).
 7. First load: `sudo -u railkit RAILKIT_DSN=postgresql:///railkit uv run --project python/railkit railkit refresh`.
+   The first run also downloads about 2,500 STB weekly filings (20-30 minutes); later runs fetch only new ones.
    This also runs the FARS-FRA linkage study (it prints `SKIPPED  linkage` until FARS and FRA
    crossing data are loaded). Then render: `sudo -u railkit RAILKIT_DB=railkit deploy/render-site.sh`.
 8. Add an external uptime monitor (e.g. UptimeRobot) for the site URL.
