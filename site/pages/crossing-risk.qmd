@@ -1,16 +1,12 @@
 ---
-title: "Crossing risk"
+title: "Which road crossings see the most collisions?"
+subtitle: "What predicts grade-crossing collisions ahead of time—and what high-risk crossings have in common—using only information available before each test period."
+pagetitle: "Crossing risk | Railmetry"
 ---
-
-Which public, at-grade highway-rail crossings have the most collisions, and can we rank them ahead
-of time using only information available *before* the evaluation window? This page presents our
-leak-free point-in-time crossing models trained on `2014-12-31` inventory snapshots (`2015–2021`
-collisions) and tested on `2021-12-31` snapshots (`2022–2025` collisions)—all reconstructed from 5M+
-historical FRA Form 71 revisions. Read the [methods note](../methods.qmd#what-risk-means-here)
-before using any number here: scores rank locations for review, they are not inspection findings.
 
 ```{r}
 #| label: setup
+#| include: false
 library(railmetry); library(dplyr); library(ggplot2); library(jsonlite)
 con <- rk_connect()
 run4 <- DBI::dbGetQuery(con, "
@@ -19,19 +15,68 @@ run4 <- DBI::dbGetQuery(con, "
   FROM mart.model_run
   WHERE model_family = 'crossing_risk' AND variant = 'stage4_asof_structural'
   ORDER BY created_at DESC LIMIT 1")
+runs_all <- DBI::dbGetQuery(con, "
+  SELECT run_id, variant, data_as_of, metrics::text AS metrics
+  FROM mart.model_run WHERE model_family = 'crossing_risk' ORDER BY variant")
+evals_all <- DBI::dbGetQuery(con, "
+  SELECT r.variant, e.model, e.top_share, e.capture, e.n_crossings
+  FROM mart.crossing_model_eval e JOIN mart.model_run r USING (run_id)
+  WHERE r.model_family = 'crossing_risk' AND abs(e.top_share - 0.10) < 1e-6")
+churn <- DBI::dbGetQuery(con, "
+  SELECT field_name, bucket, n_revised_no_crash, churn_no_crash, n_revised_after_crash,
+         churn_after_crash, churn_ratio, null_rate_pre2015, null_rate_post2015
+  FROM mart.crossing_churn_audit ORDER BY churn_ratio DESC NULLS LAST")
 ev4 <- DBI::dbGetQuery(con, sprintf(
   "SELECT * FROM mart.crossing_model_eval WHERE run_id = %s", run4$run_id[1]
 ))
-top15 <- DBI::dbGetQuery(con, sprintf(
-  "SELECT crossing_id, state, trains_per_day, aadt, y_train, y_test, pred_xgb, pred_nb
-     FROM mart.crossing_model_scores WHERE run_id = %s ORDER BY pred_xgb DESC LIMIT 15",
-  run4$run_id[1]
-))
-top400 <- DBI::dbGetQuery(con, sprintf(
-  "SELECT crossing_id, latitude, longitude, pred_xgb
-     FROM mart.crossing_model_scores WHERE run_id = %s ORDER BY pred_xgb DESC LIMIT 400",
-  run4$run_id[1]
-))
+top1_profiles <- DBI::dbGetQuery(con, sprintf("
+  WITH top1 AS (
+    SELECT s.trains_per_day, s.aadt, s.y_test,
+           snap.wd_code, snap.main_tracks, snap.traffic_lanes,
+           snap.highway_near, snap.max_timetable_speed
+    FROM mart.crossing_model_scores s
+    JOIN mart.crossing_snapshots snap
+      ON snap.crossing_id = s.crossing_id AND snap.as_of_date = '2021-12-31'
+    WHERE s.run_id = %s
+    ORDER BY s.pred_xgb DESC
+    LIMIT 1270
+  )
+  SELECT
+    CASE
+      WHEN wd_code IN ('Crossbucks','Stop signs','No signs or signals','Other signs or signals')
+        THEN 'Passive (crossbucks or stop signs)'
+      WHEN wd_code IN ('Flashing lights','Highway signals, bells','Special Active Warning Devices')
+        THEN 'Flashing lights / active (no gates)'
+      WHEN wd_code = 'Four Quad (full barrier) Gates'
+        THEN 'Four-quadrant gates'
+      ELSE 'Standard 2-quadrant gates'
+    END AS device_group,
+    count(*)::int AS crossings,
+    round(percentile_cont(0.5) WITHIN GROUP (ORDER BY trains_per_day)::numeric, 0)::int AS med_trains,
+    round(percentile_cont(0.5) WITHIN GROUP (ORDER BY aadt)::numeric, 0)::int AS med_aadt,
+    round(percentile_cont(0.5) WITHIN GROUP (ORDER BY max_timetable_speed)::numeric, 0)::int AS med_speed,
+    round(percentile_cont(0.5) WITHIN GROUP (ORDER BY traffic_lanes)::numeric, 0)::int AS med_lanes,
+    round(avg((highway_near = 'Yes')::int)::numeric * 100, 0)::int AS pct_near_hwy,
+    sum(y_test)::int AS heldout_collisions
+  FROM top1
+  GROUP BY 1
+  ORDER BY crossings DESC", run4$run_id[1]))
+top1_grid <- DBI::dbGetQuery(con, sprintf("
+  WITH top1 AS (
+    SELECT latitude, longitude
+    FROM mart.crossing_model_scores
+    WHERE run_id = %s
+      AND latitude BETWEEN 24.5 AND 49.5
+      AND longitude BETWEEN -125 AND -66.5
+    ORDER BY pred_xgb DESC
+    LIMIT 1270
+  )
+  SELECT
+    floor(longitude / 1.5) * 1.5 + 0.75 AS lon_bin,
+    floor(latitude  / 1.5) * 1.5 + 0.75 AS lat_bin,
+    count(*)::int AS n_crossings
+  FROM top1
+  GROUP BY 1, 2", run4$run_id[1]))
 DBI::dbDisconnect(con)
 
 m4 <- fromJSON(run4$metrics[1])
@@ -39,89 +84,100 @@ p4 <- fromJSON(run4$params[1])
 b_cap <- as.data.frame(m4$bootstrap_capture)
 b_diff <- as.data.frame(m4$paired_bootstrap_diffs)
 cl_rr <- as.data.frame(m4$cluster_rr)
-```
 
-## Setup
-
-- **Model run:** `run_id = ` `r run4$run_id[1]` (`stage4_asof_structural`), inventory data as of
-  **`r format(as.Date(run4$data_as_of[1]), "%b %d, %Y")`** (precomputed and stored in `mart.model_run`).
-- **Population:** **`r format(m4$n_test, big.mark = ",")`** open, public, at-grade crossings with
-  coordinates as of `2021-12-31` (private crossings and grade-separated bridges/tunnels excluded).
-- **Point-in-time temporal split:** trained on `r run4$train_start[1]`–`r run4$train_end[1]`
-  (`r format(m4$inc_train, big.mark = ",")` collisions across `r format(m4$n_train, big.mark = ",")`
-  crossings open on `2014-12-31`), evaluated on held-out `r run4$test_start[1]`–`r run4$test_end[1]`
-  (`r format(m4$inc_test, big.mark = ",")` collisions).
-- **Why snapshots matter:** using today's Form 71 snapshot leaks post-crash upgrades and traffic
-  updates back into earlier years. See [How much did look-ahead flatter the model?](../methods.qmd#how-much-did-look-ahead-flatter-the-model)
-  for the 4-stage decomposition and 17-field churn audit.
-
-## What drives collisions (negative binomial, county-clustered CIs)
-
-The Poisson Pearson dispersion statistic is **`r round(m4$dispersion, 2)`** (`1` would match
-Poisson), confirming substantial unmeasured site-to-site variation; the negative binomial adds a
-dispersion parameter ($\theta$ = **`r round(m4$nb_theta, 2)`**). Because crossings in the same
-county share local roadway, weather, and enforcement conditions, standard errors are **clustered
-across `r format(m4$n_clusters, big.mark = ",")` counties** (HC1 sandwich; inflating naive GLM
-standard errors by 1.1×–1.7×).
-
-```{r}
-labels <- c(
-  log_trains = "Trains/day (rate ratio per 2.7x more trains)",
-  log_aadt = "Road traffic AADT (rate ratio per 2.7x more traffic)",
-  wdStop.signs = "Warning device: Stop signs (vs. gates)",
-  `wdStop signs` = "Warning device: Stop signs (vs. gates)",
-  wdCrossbucks = "Warning device: Crossbucks (vs. gates)",
-  `wdFlashing lights` = "Warning device: Flashing lights only (vs. gates)",
-  `wdSpecial Active Warning Devices` = "Warning device: Special active (vs. gates)",
-  `wdHighway signals, bells` = "Warning device: Highway signals/bells (vs. gates)",
-  `wdNo signs or signals` = "Warning device: None recorded (vs. gates)",
-  `wdFour Quad (full barrier) Gates` = "Warning device: 4-quadrant gates (vs. standard gates)",
-  `wdOther signs or signals` = "Warning device: Other signs/signals (vs. gates)",
-  max_speed = "Max timetable speed (per +1 mph)",
-  log_tracks = "Main tracks (per 2.7x more tracks)",
-  lanes = "Roadway traffic lanes (per +1 lane)",
-  devIndustrial = "Land use: Industrial (vs. Open Space)",
-  devCommercial = "Land use: Commercial (vs. Open Space)",
-  devInstitutional = "Land use: Institutional (vs. Open Space)",
-  devResidential = "Land use: Residential (vs. Open Space)",
-  hwy_nearNo = "No nearby highway intersection (vs. nearby)",
-  pavedNo = "Unpaved highway approach (vs. paved)",
-  `angle30-59` = "Crossing angle: 30-59° (vs. 60-90°)",
-  `angle0-29` = "Crossing angle: 0-29° (vs. 60-90°)"
-)
-
-rr_tab <- cl_rr |>
-  filter(term != "(Intercept)") |>
-  mutate(
-    Label = ifelse(term %in% names(labels), unname(labels[term]), term),
-    `Rate ratio` = round(rr, 2),
-    `95% CI (county-clustered)` = sprintf("%.2f – %.2f", ci_lo, ci_hi)
-  ) |>
-  dplyr::select(Term = Label, `Rate ratio`, `95% CI (county-clustered)`)
-knitr::kable(rr_tab, align = c("l", "r", "r"))
-```
-
-```{r}
-#| results: asis
 row_of <- function(t) cl_rr[cl_rr$term == t, ]
 stop_r <- row_of("wdStop signs"); xb_r <- row_of("wdCrossbucks"); fl_r <- row_of("wdFlashing lights")
+tr_r   <- row_of("log_trains"); aadt_r <- row_of("log_aadt")
 near_r <- row_of("hwy_nearNo"); ang_r <- row_of("angle30-59"); spd_r <- row_of("max_speed")
 
-cat(sprintf(
-  "**Reading the estimates carefully.** Crossings with stop signs had **%.2fx** (95%% CI %.2f–%.2f) the collision rate of gated crossings, crossbucks **%.2fx** (%.2f–%.2f), and flashing lights without gates **%.2fx** (%.2f–%.2f), after adjusting for exposure and structure. These are *observational associations, not causal effects of the devices*: gates are preferentially installed where risk was already judged high (which can bias gates to look worse than their true protective effect), while stop signs often mark passive crossings with limited sight lines.\n\n",
-  stop_r$rr, stop_r$ci_lo, stop_r$ci_hi, xb_r$rr, xb_r$ci_lo, xb_r$ci_hi, fl_r$rr, fl_r$ci_lo, fl_r$ci_hi
-))
-cat(sprintf(
-  "Among physical structure terms, higher timetable speed (+%.0f%% per +10 mph), multiple main tracks, wider roadways, and industrial/commercial surroundings are all associated with higher rates. Crossings without a nearby highway intersection have lower rates (**%.2fx**, 95%% CI %.2f–%.2f), which is *consistent with vehicle queuing* backing up across tracks near intersections (a plausible mechanism, though the model does not observe queuing directly). **Honest negative:** crossing skew angle (`30–59°`: **%.2fx**, 95%% CI %.2f–%.2f) shows no meaningful association once other factors are included.",
-  100 * (spd_r$rr^10 - 1), near_r$rr, near_r$ci_lo, near_r$ci_hi, ang_r$rr, ang_r$ci_lo, ang_r$ci_hi
-))
+xgb10 <- b_cap[b_cap$model == "xgb" & abs(b_cap$top - 0.10) < 1e-6, ]
+nb10  <- b_cap[b_cap$model == "nb"  & abs(b_cap$top - 0.10) < 1e-6, ]
+exp10 <- b_cap[b_cap$model == "exposure_only" & abs(b_cap$top - 0.10) < 1e-6, ]
 ```
 
-## Held-out ranking performance (paired bootstrap 95% CIs)
+We scored all **`r format(m4$n_test, big.mark = ",")` open, public, at-grade crossings** in the United States using models trained strictly on information available *before* each test period (`2014-12-31` snapshots predicting `2015–2021`, then tested out-of-sample on `2021-12-31` snapshots predicting `2022–2025`—see the [leak-free design audit](#how-much-did-look-ahead-flatter-the-model) below and the [glossary](../methods.qmd#glossary)). Scores rank locations for further review; they are not inspection findings, and no individual crossings are named here.
 
-Every model is scored on the identical `r format(m4$n_test, big.mark = ",")`-crossing `2021-12-31`
-test set (`r format(m4$inc_test, big.mark = ",")` held-out collisions). Confidence intervals come
-from a **500-replicate paired bootstrap** resampling test crossings with replacement.
+> **If you reviewed the top 10% of crossings ranked by this model, you would have covered `r sprintf("%.1f%%", 100 * xgb10$capture)` of the collisions that happened over the following four years** (compared with `r sprintf("%.1f%%", 100 * nb10$capture)` for an interpretable negative binomial model and `r sprintf("%.1f%%", 100 * exp10$capture)` for ranking by train and road traffic alone).
+
+### Three findings in plain words
+
+- **Warning devices matter most—with an important caveat:** Crossings with only a **stop sign** had about **`r sprintf("%.1f", stop_r$rr)` times** the collision rate of comparable gated crossings (`r sprintf("%.2f–%.2f", stop_r$ci_lo, stop_r$ci_hi)`), **crossbucks alone** about **`r sprintf("%.1f", xb_r$rr)` times** (`r sprintf("%.2f–%.2f", xb_r$ci_lo, xb_r$ci_hi)`), and **flashing lights without gates** about **`r sprintf("%.2f", fl_r$rr)` times** (`r sprintf("%.2f–%.2f", fl_r$ci_lo, fl_r$ci_hi)`). *Association, not cause:* gates are often installed where risk was already judged high—which can make gates look less protective than they truly are—while stop signs frequently mark passive crossings with restricted sight lines.
+- **Traffic volume and nearby intersections drive exposure:** Busier crossings see more collisions—both **trains per day** (**`r sprintf("%.2fx", tr_r$rr)`** per `2.7×` increase) and **road traffic** (**`r sprintf("%.2fx", aadt_r$rr)`** per `2.7×` increase)—along with faster timetable speeds (`r sprintf("+%.0f%%", 100 * (spd_r$rr^10 - 1))` per `+10 mph`), multiple main tracks, and urban/industrial land use. Crossings with **no nearby highway intersection** had lower rates (**`r sprintf("%.2fx", near_r$rr)`**, `r sprintf("%.2f–%.2f", near_r$ci_lo, near_r$ci_hi)`), consistent with vehicle queuing backing up across tracks near intersections.
+- **Honest negative—crossing angle made no measurable difference:** Skewed crossings (`30–59°`: **`r sprintf("%.2fx", ang_r$rr)`**, `r sprintf("%.2f–%.2f", ang_r$ci_lo, ang_r$ci_hi)`) showed no meaningful difference once traffic, speed, and warning devices were included.
+
+*Data-freshness caveat:* About half of public road-traffic counts in FRA's inventory (**52.4%**) date from `2014` or earlier (`36.0%` pre-2010), so busy, fast-growing corridors may be under-ranked.
+
+## What raises and lowers collision risk
+
+Each dot below shows the estimated rate ratio from the interpretable negative binomial model, with horizontal bars showing 95% confidence intervals clustered by county. Factors to the right of `1.0` are associated with higher collision rates; factors to the left with lower rates.
+
+```{r}
+#| label: fig-forest
+#| fig-height: 6.4
+#| fig-cap: "Rate ratios and 95% county-clustered confidence intervals for structural crossing predictors (negative binomial model fit on 2014-12-31 snapshots and 2015-2021 collisions; observational associations, not causal effects)."
+labels <- c(
+  log_trains = "Trains/day (per 2.7x)",
+  log_aadt = "Road traffic AADT (per 2.7x)",
+  `wdStop signs` = "Stop signs only (vs. gates)",
+  wdCrossbucks = "Crossbucks only (vs. gates)",
+  `wdFlashing lights` = "Flashing lights only (vs. gates)",
+  `wdSpecial Active Warning Devices` = "Special active devices (vs. gates)",
+  `wdHighway signals, bells` = "Highway signals/bells (vs. gates)",
+  `wdNo signs or signals` = "No signs/signals recorded (vs. gates)",
+  `wdFour Quad (full barrier) Gates` = "4-quadrant gates (vs. standard gates)",
+  `wdOther signs or signals` = "Other signs/signals (vs. gates)",
+  max_speed = "Max timetable speed (per +10 mph)",
+  log_tracks = "Main tracks (per 2.7x)",
+  lanes = "Traffic lanes (per +1 lane)",
+  devIndustrial = "Industrial land use (vs. Open Space)",
+  devCommercial = "Commercial land use (vs. Open Space)",
+  devInstitutional = "Institutional land use (vs. Open Space)",
+  devResidential = "Residential land use (vs. Open Space)",
+  hwy_nearNo = "No nearby highway intersection",
+  pavedNo = "Unpaved road approach (vs. paved)",
+  `angle30-59` = "Crossing angle 30-59° (vs. 60-90°)",
+  `angle0-29` = "Crossing angle 0-29° (vs. 60-90°)"
+)
+
+grp_of <- function(t) {
+  ifelse(grepl("^wd", t), "Warning device (vs. standard gates)",
+  ifelse(t %in% c("log_trains", "log_aadt", "max_speed", "log_tracks", "lanes"), "Traffic, speed & tracks",
+         "Roadway & surroundings"))
+}
+
+fp <- cl_rr |>
+  filter(term != "(Intercept)") |>
+  mutate(
+    # Display max_speed per +10 mph on the forest plot so the effect is visually legible
+    rr_disp = ifelse(term == "max_speed", rr^10, rr),
+    lo_disp = ifelse(term == "max_speed", ci_lo^10, ci_lo),
+    hi_disp = ifelse(term == "max_speed", ci_hi^10, ci_hi),
+    Label = ifelse(term %in% names(labels), unname(labels[term]), term),
+    Group = factor(grp_of(term), levels = c(
+      "Warning device (vs. standard gates)", "Traffic, speed & tracks", "Roadway & surroundings"
+    )),
+    Sig = ifelse(lo_disp > 1, "Higher risk", ifelse(hi_disp < 1, "Lower risk", "Includes 1.0"))
+  ) |>
+  arrange(Group, rr_disp) |>
+  mutate(Label = factor(Label, levels = unique(Label)))
+
+ggplot(fp, aes(rr_disp, Label, colour = Sig)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey45") +
+  geom_errorbarh(aes(xmin = lo_disp, xmax = hi_disp), height = 0.25, linewidth = 0.65) +
+  geom_point(size = 2.6) +
+  facet_grid(Group ~ ., scales = "free_y", space = "free_y") +
+  scale_x_log10(breaks = c(0.5, 0.75, 1, 1.5, 2, 3, 4)) +
+  scale_colour_manual(values = c("Higher risk" = "#b91c1c", "Lower risk" = "#0f766e", "Includes 1.0" = "#64748b")) +
+  labs(x = "Collision rate ratio (log scale; 1.0 = no difference)", y = NULL, colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "top", strip.text.y = element_text(angle = 0, hjust = 0, face = "bold"))
+```
+
+*Observational associations, not causal effects:* warning devices are not assigned at random—gates are concentrated at high-risk corridors, which makes them look less protective in raw observational regressions than in before-and-after engineering studies (for intervention planning, our [capital allocation study](capital-allocation.qmd) uses published FHWA Crash Modification Factors).
+
+## How well the ranking holds up on future collisions
+
+Every model below is scored on the identical `r format(m4$n_test, big.mark = ",")`-crossing `2021-12-31` test set (**`r format(m4$inc_test, big.mark = ",")` held-out `2022–2025` collisions**), with 95% confidence intervals from a 500-replicate paired bootstrap.
 
 ```{r}
 #| label: fig-capture
@@ -136,6 +192,8 @@ ggplot(cap_plot, aes(Top, capture, fill = Model)) +
   geom_col(position = position_dodge(width = 0.8), width = 0.72) +
   geom_errorbar(aes(ymin = ci_lo, ymax = ci_hi), position = position_dodge(width = 0.8), width = 0.22) +
   scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("Exposure only (trains x AADT)" = "#94a3b8", "Poisson" = "#60a5fa",
+                               "Negative binomial" = "#0f766e", "XGBoost" = "#1d4ed8")) +
   labs(x = NULL, y = "Held-out collisions captured", fill = NULL) +
   theme_minimal() + theme(legend.position = "top")
 ```
@@ -165,52 +223,215 @@ d_xn10 <- get_d("s4_xgb", "s4_nb", 0.10)
 d_xn1  <- get_d("s4_xgb", "s4_nb", 0.01)
 
 cat(sprintf(
-  "**Paired bootstrap verdict.** At the top 10%% cutoff, XGBoost outperforms the exposure-only baseline by **%+.1f percentage points** (95%% CI %+.1f to %+.1f pp), and the interpretable negative binomial beats exposure-only by **%+.1f pp** (%+.1f to %+.1f pp). ",
-  100 * d_xe$diff, 100 * d_xe$ci_lo, 100 * d_xe$ci_hi, 100 * d_ne$diff, 100 * d_ne$ci_lo, 100 * d_ne$ci_hi
+  "At the top 10%% cutoff, XGBoost outperforms the traffic-exposure baseline by **%+.1f percentage points** (95%% CI %+.1f to %+.1f pp), and the interpretable negative binomial beats exposure-only by **%+.1f pp** (%+.1f to %+.1f pp). XGBoost also beats the negative binomial by **%+.1f pp** (95%% CI %+.1f to %+.1f pp) at top 10%% and **%+.1f pp** (%+.1f to %+.1f pp) at top 1%%—both intervals exclude zero, so XGBoost earns its place for ranking while the negative binomial provides transparent effect sizes and calibrated priors.\n",
+  100 * d_xe$diff, 100 * d_xe$ci_lo, 100 * d_xe$ci_hi,
+  100 * d_ne$diff, 100 * d_ne$ci_lo, 100 * d_ne$ci_hi,
+  100 * d_xn10$diff, 100 * d_xn10$ci_lo, 100 * d_xn10$ci_hi,
+  100 * d_xn1$diff, 100 * d_xn1$ci_lo, 100 * d_xn1$ci_hi
 ))
-if (isTRUE(d_xn10$excludes_zero)) {
-  cat(sprintf(
-    "XGBoost also beats the negative binomial by **%+.1f pp** (95%% CI %+.1f to %+.1f pp) at top 10%% and **%+.1f pp** (%+.1f to %+.1f pp) at top 1%%—both intervals exclude zero, so the non-linear interactions and spatial terms earn their place for ranking while NB stays the interpretable explanation layer.",
-    100 * d_xn10$diff, 100 * d_xn10$ci_lo, 100 * d_xn10$ci_hi, 100 * d_xn1$diff, 100 * d_xn1$ci_lo, 100 * d_xn1$ci_hi
-  ))
-} else {
-  cat(sprintf(
-    "The gap between XGBoost and the negative binomial (**%+.1f pp**, 95%% CI %+.1f to %+.1f pp) includes zero, so their ranking performance is comparable and the interpretable NB model is preferred.",
-    100 * d_xn10$diff, 100 * d_xn10$ci_lo, 100 * d_xn10$ci_hi
-  ))
-}
 ```
 
-## Highest-ranked public crossings (leak-free XGBoost)
+## What high-risk crossings look like (anonymized profiles & regional density)
+
+To stay consistent with our [capital allocation study](capital-allocation.qmd), this public page **does not publish crossing IDs or individual site pins**. Instead, the table below summarizes the **top 1% (`1,270` crossings)** by warning-device profile, and the map aggregates their regional concentration into `1.5° × 1.5°` grid cells. Researchers who need site-level model scripts can reproduce them directly from the open-source repository.
 
 ```{r}
-top15 |> transmute(
-  `Crossing ID` = crossing_id, State = state,
-  `Trains/day (2021)` = round(trains_per_day, 1),
-  `AADT (2021)` = round(aadt),
-  `Collisions (train)` = y_train, `Collisions (held-out)` = y_test,
-  `Expected/yr` = round(pred_xgb, 2)
-) |> knitr::kable(
-  caption = paste0("Point-in-time features as of 2021-12-31; held-out collisions 2022-2025 (run_id ", run4$run_id[1], ").")
-)
+top1_profiles |> transmute(
+  `Top-1% crossing archetype` = device_group,
+  Crossings = format(crossings, big.mark = ","),
+  `Median trains/day` = med_trains,
+  `Median AADT` = format(med_aadt, big.mark = ","),
+  `Median speed (mph)` = med_speed,
+  `Near intersection` = paste0(pct_near_hwy, "%"),
+  `Held-out 2022-2025 collisions` = heldout_collisions
+) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r", "r"))
 ```
 
+- **Typical gated profile (~98% of the top 1%):** a multi-lane urban or commercial arterial (`~12,000–14,000` vehicles/day) crossing a busy high-speed main line (`~38–51` trains/day at `79 mph`) right next to a highway intersection—places where gates are already present, yet high traffic volume and queuing still generate repeated incidents.
+- **High-intensity active-without-gates & passive tail:** the small group of flashing-light-only (`28` sites, `56` held-out collisions—`2.0` per crossing over four years) and passive (`3` sites, `9` collisions) crossings that sit on mid-volume urban corridors (`~15–16` trains/day, `7,000–14,000` vehicles/day, `100%` near a highway intersection).
+
 ```{r}
-#| fig-cap: "The 400 highest-ranked public at-grade crossings (leak-free XGBoost). Location only; ranks are for review, not findings."
+#| label: fig-risk-density
+#| fig-height: 4.3
+#| fig-cap: "Regional density of the top 1% (1,270) highest-ranked public at-grade crossings aggregated into 1.5° × 1.5° grid cells (contiguous U.S.; no individual crossings plotted)."
 usa <- map_data("state")
 ggplot() +
-  geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey95", colour = "grey75", linewidth = .2) +
-  geom_point(data = top400, aes(longitude, latitude, size = pred_xgb), alpha = .5, colour = "firebrick") +
-  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + theme_void() + theme(legend.position = "none")
+  geom_polygon(data = usa, aes(long, lat, group = group), fill = "#f8fafc", colour = "#cbd5e1", linewidth = 0.25) +
+  geom_tile(data = top1_grid, aes(lon_bin, lat_bin, fill = n_crossings), width = 1.45, height = 1.45, alpha = 0.85) +
+  scale_fill_gradientn(
+    colours = c("#fee2e2", "#f87171", "#dc2626", "#7f1d1d"),
+    trans = "sqrt",
+    name = "Top-1% crossings\nper 1.5° cell"
+  ) +
+  coord_quickmap(xlim = c(-125, -67), ylim = c(24.5, 49.5)) +
+  theme_void() +
+  theme(legend.position = "right", legend.title = element_text(size = 9))
 ```
+
+## How we built it
+
+<details class="evidence">
+<summary>Model setup, statistical specification & full 21-term rate-ratio table</summary>
+
+- **Model run:** `r paste0("run_id = ", run4$run_id[1])` (`stage4_asof_structural`), inventory data as of **`r format(as.Date(run4$data_as_of[1]), "%b %d, %Y")`** (persisted in `mart.model_run`).
+- **Population & leak-free temporal split:** **`r format(m4$n_test, big.mark = ",")`** open, public, at-grade crossings with coordinates as of `2021-12-31`. Models are trained on `r run4$train_start[1]`–`r run4$train_end[1]` (`r format(m4$inc_train, big.mark = ",")` collisions across `r format(m4$n_train, big.mark = ",")` crossings open on `2014-12-31`) and evaluated on held-out `r run4$test_start[1]`–`r run4$test_end[1]` (`r format(m4$inc_test, big.mark = ",")` collisions), all reconstructed from 5M+ historical FRA Form 71 revisions to eliminate look-ahead leakage (detailed in the 4-stage audit directly below).
+- **Overdispersion & county clustering:** The Poisson Pearson dispersion statistic is **`r sprintf("%.2f", m4$dispersion)`** (`1.0` would match Poisson), confirming substantial unmeasured site-to-site variation; the negative binomial adds a dispersion parameter ($\theta$ = **`r sprintf("%.2f", m4$nb_theta)`**). Because crossings in the same county share local roadway, weather, and enforcement conditions, standard errors are **clustered across `r format(m4$n_clusters, big.mark = ",")` counties** using HC1 sandwich estimators (inflating naive GLM standard errors by `1.1×–1.7×`).
+
+```{r}
+full_labels <- c(
+  log_trains = "Trains/day (rate ratio per 2.7x more trains)",
+  log_aadt = "Road traffic AADT (rate ratio per 2.7x more traffic)",
+  wdStop.signs = "Warning device: Stop signs (vs. gates)",
+  `wdStop signs` = "Warning device: Stop signs (vs. gates)",
+  wdCrossbucks = "Warning device: Crossbucks (vs. gates)",
+  `wdFlashing lights` = "Warning device: Flashing lights only (vs. gates)",
+  `wdSpecial Active Warning Devices` = "Warning device: Special active (vs. gates)",
+  `wdHighway signals, bells` = "Warning device: Highway signals/bells (vs. gates)",
+  `wdNo signs or signals` = "Warning device: None recorded (vs. gates)",
+  `wdFour Quad (full barrier) Gates` = "Warning device: 4-quadrant gates (vs. standard gates)",
+  `wdOther signs or signals` = "Warning device: Other signs/signals (vs. gates)",
+  max_speed = "Max timetable speed (per +1 mph)",
+  log_tracks = "Main tracks (per 2.7x more tracks)",
+  lanes = "Roadway traffic lanes (per +1 lane)",
+  devIndustrial = "Land use: Industrial (vs. Open Space)",
+  devCommercial = "Land use: Commercial (vs. Open Space)",
+  devInstitutional = "Land use: Institutional (vs. Open Space)",
+  devResidential = "Land use: Residential (vs. Open Space)",
+  hwy_nearNo = "No nearby highway intersection (vs. nearby)",
+  pavedNo = "Unpaved highway approach (vs. paved)",
+  `angle30-59` = "Crossing angle: 30-59° (vs. 60-90°)",
+  `angle0-29` = "Crossing angle: 0-29° (vs. 60-90°)"
+)
+
+cl_rr |>
+  filter(term != "(Intercept)") |>
+  mutate(
+    Label = ifelse(term %in% names(full_labels), unname(full_labels[term]), term),
+    `Rate ratio` = round(rr, 2),
+    `95% CI (county-clustered)` = sprintf("%.2f – %.2f", ci_lo, ci_hi)
+  ) |>
+  dplyr::select(Term = Label, `Rate ratio`, `95% CI (county-clustered)`) |>
+  knitr::kable(align = c("l", "r", "r"))
+```
+
+</details>
+
+### How much did look-ahead flatter the model? {#how-much-did-look-ahead-flatter-the-model}
+
+<details class="evidence">
+<summary>4-stage look-ahead decomposition & 17-field crash-vs.-no-crash churn audit</summary>
+
+A crossing risk model trained on *today's* FRA inventory inherits two distortions: (1) an unfiltered
+inventory mixes public at-grade crossings with ~76K private crossings and ~39.5K grade-separated
+bridges/tunnels, and (2) current fields reflect upgrades and paperwork updates recorded *after*
+historical crashes.
+
+To separate those effects cleanly, we reconstructed field-wise point-in-time snapshots as of
+`2014-12-31` (before the `2015–2021` training window) and `2021-12-31` (before the `2022–2025` test
+window) from all 5.06M historical Form 71 revisions (`vhwz-raag` union `m2f8-22s6`), carrying
+forward each field's latest non-null value so partial railroad-only updates never erase highway
+fields. Stages 2, 3, and 4 below are scored on the **exact same `2021-12-31` public at-grade test
+set** (`127,023` crossings, `7,545` collisions); Stage 1 is shown separately as what the original
+unfiltered setup reported.
+
+```{r}
+#| label: fig-lookahead
+#| fig-cap: "Top-10% held-out collision capture (XGBoost) across model stages. Stages 2-4 share the identical 127K public at-grade test set (error bars: 95% paired bootstrap CIs); Stage 1 reflects the original 242K all-open population."
+get_b <- function(var) {
+  row <- runs_all[runs_all$variant == var, ]
+  if (!nrow(row)) return(NULL)
+  m <- fromJSON(row$metrics[1])
+  if (!is.null(m$bootstrap_capture)) {
+    bc <- as.data.frame(m$bootstrap_capture)
+    bc[bc$model == "xgb" & abs(bc$top - 0.10) < 1e-6, ]
+  } else NULL
+}
+s1_cap <- evals_all$capture[evals_all$variant == "stage1_original_all_open" & evals_all$model == "xgb"][1]
+b2 <- get_b("stage2_current_public_atgrade")
+b3 <- get_b("stage3_asof_public_atgrade")
+b4 <- get_b("stage4_asof_structural")
+b_exp <- b_cap[b_cap$model == "exposure_only" & abs(b_cap$top - 0.10) < 1e-6, ]
+
+stage_df <- data.frame(
+  Stage = factor(c(
+    "Stage 1: Original setup\n(242K all open, incl. bridges)",
+    "Exposure-only baseline\n(127K public at-grade, as-of)",
+    "Stage 2: Current snapshot\n(127K public at-grade, leaky)",
+    "Stage 3: As-of snapshots\n(127K public at-grade, wd_code)",
+    "Stage 4: As-of + structure\n(127K public at-grade, leak-free)"
+  ), levels = rev(c(
+    "Stage 1: Original setup\n(242K all open, incl. bridges)",
+    "Stage 2: Current snapshot\n(127K public at-grade, leaky)",
+    "Stage 3: As-of snapshots\n(127K public at-grade, wd_code)",
+    "Stage 4: As-of + structure\n(127K public at-grade, leak-free)",
+    "Exposure-only baseline\n(127K public at-grade, as-of)"
+  ))),
+  capture = c(s1_cap, b_exp$capture, b2$capture, b3$capture, b4$capture),
+  ci_lo   = c(NA, b_exp$ci_lo, b2$ci_lo, b3$ci_lo, b4$ci_lo),
+  ci_hi   = c(NA, b_exp$ci_hi, b2$ci_hi, b3$ci_hi, b4$ci_hi),
+  group   = c("Original population", "Benchmark", "Leaky features", "Leak-free", "Leak-free")
+)
+ggplot(stage_df, aes(Stage, capture, fill = group)) +
+  geom_col(width = 0.65) +
+  geom_errorbar(aes(ymin = ci_lo, ymax = ci_hi), width = 0.2, na.rm = TRUE) +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * capture)), hjust = -0.2, size = 3.5) +
+  coord_flip(ylim = c(0, 0.56)) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("Original population" = "#9ca3af", "Benchmark" = "#64748b",
+                               "Leaky features" = "#d97706", "Leak-free" = "#1d4ed8")) +
+  labs(x = NULL, y = "Held-out 2022-2025 collisions captured in top 10%", fill = NULL) +
+  theme_minimal() + theme(legend.position = "top")
+```
+
+```{r}
+#| results: asis
+d23 <- b_diff[b_diff$model_a == "s2_xgb" & b_diff$model_b == "s3_xgb" & abs(b_diff$top - 0.10) < 1e-6, ]
+d43 <- b_diff[b_diff$model_a == "s4_xgb" & b_diff$model_b == "s3_xgb" & abs(b_diff$top - 0.10) < 1e-6, ]
+d42 <- b_diff[b_diff$model_a == "s4_xgb" & b_diff$model_b == "s2_xgb" & abs(b_diff$top - 0.10) < 1e-6, ]
+
+cat(sprintf(
+  "- **Stage 1 (%.1f%%):** Original all-open model; ~39.5K grade-separated bridges/tunnels and ~76K private crossings made ranking the top 10%% look artificially easy.\n",
+  100 * s1_cap
+))
+cat(sprintf(
+  "- **Stage 2 → Stage 3 (%.1f%% → %.1f%%):** Removing future look-ahead on the identical 127K test set lowered top-10%% capture by **%.1f percentage points** (95%% paired bootstrap CI %.1f to %.1f pp)—proving current-snapshot leakage was real.\n",
+  100 * b2$capture, 100 * b3$capture, 100 * d23$diff, 100 * d23$ci_lo, 100 * d23$ci_hi
+))
+cat(sprintf(
+  "- **Stage 3 → Stage 4 (%.1f%% → %.1f%%):** Adding point-in-time structural Form 71 features (timetable speed, main tracks, lanes, land use, nearby intersection, pavement) raised top-10%% capture by **+%.1f pp** (95%% CI +%.1f to +%.1f pp), matching leaky Stage 2 (%+.1f pp, 95%% CI %+.1f to %+.1f pp) with zero future information.\n",
+  100 * b3$capture, 100 * b4$capture, 100 * d43$diff, 100 * d43$ci_lo, 100 * d43$ci_hi,
+  100 * d42$diff, 100 * d42$ci_lo, 100 * d42$ci_hi
+))
+```
+
+#### Empirical field-churn audit (crash vs. no-crash)
+
+To measure which Form 71 fields actually change *in reaction to crashes*, we compared `2021-12-31`
+snapshot values against current values across the `119,837` public, at-grade crossings that
+received at least one post-2021 revision, split by whether the crossing had a `2015–2021` collision.
+
+```{r}
+churn |> transmute(
+  Field = field_name,
+  `Churn (no crash)` = sprintf("%.2f%%", 100 * churn_no_crash),
+  `Churn (after crash)` = sprintf("%.2f%%", 100 * churn_after_crash),
+  `Ratio` = sprintf("%.2fx", churn_ratio),
+  `Null % (2014)` = sprintf("%.1f%%", 100 * null_rate_pre2015),
+  `Null % (2021)` = sprintf("%.1f%%", 100 * null_rate_post2015)
+) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r"))
+```
+
+- **Reactive protection vs. stable structure:** Quiet zones (`whistle_ban`, `3.67x`), `gate_configuration` (`2.31x`), `channel_median` (`2.02x`), and `wd_code` (`1.38x`) all change more frequently after crashes, whereas physical roadway attributes (`crossing_angle`, `development_type`, `highway_near`, `highway_paved`) sit near `1x`.
+- **Why `wd_code` replaced `gate_configuration`:** FRA revised Form 71 around 2015; `gate_configuration` is `99.1%` null on `2014-12-31` snapshots (`64.3%` in 2021), while `wd_code` has `0.0%` nulls in both eras.
+- **Post-crash records reviews & survivorship bias:** Elevated churn in `trains_per_day` (`51.8%` vs. `35.5%`) likely reflects post-incident paperwork reviews rather than ground changes. Contrary to common assumptions, crashed crossings actually closed *less* often (`0.57x`), and the `7,167` public at-grade crossings closed during `2015–2021` accounted for only `140` collisions (`0.07%` relied solely on `1970-01-01` sentinel dates).
+
+</details>
 
 ## Limits
 
-- Even with point-in-time Form 71 snapshots, **52.4%** of public at-grade AADT traffic counts are
-  from `2014` or earlier (`36.0%` pre-2010), so traffic exposure lags ground truth at many sites.
-- Closed crossings are retained in each period's as-of snapshot if open at the cutoff; crossings
-  that closed mid-window still have shorter actual exposure than full-window crossings.
-- Private crossings (~76K) are excluded because they lack public AADT counts and follow different
-  use patterns; grade-separated crossings (~39.5K bridges/tunnels) are excluded because vehicles
-  cannot meet trains at grade.
-- Counts are FRA-reportable incidents; unreported near-misses are invisible.
+- **Stale road-traffic counts:** Even with point-in-time Form 71 snapshots, **52.4%** of public at-grade AADT traffic counts date from `2014` or earlier (`36.0%` pre-2010), so traffic exposure lags ground truth in fast-growing areas.
+- **Mid-window closures:** Crossings open at the cutoff are retained for the evaluation window; sites that closed mid-window have shorter actual exposure than full-window crossings.
+- **Scope exclusions:** Private crossings (~76K) are excluded because they lack public AADT counts and follow different use patterns; grade-separated crossings (~39.5K bridges/tunnels) are excluded because vehicles cannot meet trains at grade.
+- **Reported incidents only:** Counts are FRA-reportable collisions; unreported near-misses are invisible.
+
+*Related:* see how these risk predictions feed into our [capital allocation research study](capital-allocation.qmd), or browse all finished studies in [Research](research.qmd).

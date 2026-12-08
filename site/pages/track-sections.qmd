@@ -1,25 +1,83 @@
 ---
-title: "Track & weather"
+title: "Track & weather: early findings"
+subtitle: "How track-geometry and rail-failure accident shares shift in extreme heat and cold—and why missing normal-day weather exposure means these are shares, not yet accident rates."
+pagetitle: "Track & weather"
 ---
-
-Where do track-caused rail accidents happen, and do they follow the temperature? FRA accident
-reports are matched to the BTS national rail network and grouped by subdivision.
 
 ```{r}
 #| label: setup
+#| include: false
 library(railmetry); library(dplyr); library(tidyr); library(ggplot2)
 con <- rk_connect()
 acc <- DBI::dbGetQuery(con, "
-  SELECT DISTINCT ON (a.reportkey) a.reportkey, a.year, a.temperature_f, a.primary_cause_code,
-         a.latitude, a.longitude, t.owner, t.subdivision, t.reported_subdivision, t.owner_matched
-    FROM clean.fra_accidents a LEFT JOIN mart.accident_track t USING (reportkey)
-   WHERE a.year >= 2012 ORDER BY a.reportkey")
+  SELECT DISTINCT ON (a.reportkey) a.reportkey, a.accident_date, a.year, a.state,
+         a.temperature_f, a.primary_cause_code, a.latitude, a.longitude,
+         t.owner, t.division, t.subdivision, t.reported_subdivision,
+         t.owner_matched, t.dist_m
+    FROM clean.fra_accidents a
+    LEFT JOIN mart.accident_track t USING (reportkey)
+   WHERE a.year >= 2012
+   ORDER BY a.reportkey, (a.latitude IS NULL), (a.temperature_f IS NULL), a.primary_cause_code NULLS LAST")
 miles <- DBI::dbGetQuery(con, "
-  SELECT owner, subdivision, sum(miles)::float8 AS miles FROM clean.narn_lines
-   WHERE subdivision IS NOT NULL GROUP BY 1, 2")
-rrs <- c("BNSF", "UP", "CSXT", "NS")
+  SELECT owner, subdivision,
+         sum(miles)::float8 AS miles,
+         mode() WITHIN GROUP (ORDER BY state) AS modal_state
+    FROM clean.narn_lines
+   WHERE subdivision IS NOT NULL
+   GROUP BY 1, 2")
 DBI::dbDisconnect(con)
+
+rrs <- c("BNSF", "UP", "CSXT", "NS")
 have <- any(!is.na(acc$subdivision))
+
+acc <- acc |>
+  mutate(
+    group = case_when(
+      grepl("^T1", primary_cause_code) ~ "Track geometry (T1)",
+      grepl("^T2", primary_cause_code) ~ "Rail and joints (T2)",
+      TRUE ~ "Everything else"
+    ),
+    is_t12 = group != "Everything else",
+    temp = ifelse(temperature_f >= -60 & temperature_f <= 130, temperature_f, NA_real_),
+    band = cut(temp, c(-Inf, 10, 32, 60, 80, 90, Inf), right = FALSE,
+               labels = c("Below 10", "10–31", "32–59", "60–79", "80–89", "90+"))
+  )
+
+sh <- acc |>
+  filter(!is.na(band)) |>
+  group_by(band) |>
+  summarise(
+    geom = mean(group == "Track geometry (T1)"),
+    rail = mean(group == "Rail and joints (T2)"),
+    n_all = n(),
+    .groups = "drop"
+  )
+g <- setNames(sh$geom, sh$band)
+r <- setNames(sh$rail, sh$band)
+
+n_all_valid <- sum(!is.na(acc$temp))
+n_t12_all   <- sum(acc$is_t12)
+max_yr      <- max(acc$year, na.rm = TRUE)
+max_dt      <- format(max(acc$accident_date, na.rm = TRUE), "%b %Y")
+track_contig <- acc |>
+  filter(is_t12, !is.na(latitude), !is.na(longitude),
+         latitude >= 24.5, latitude <= 49.5,
+         longitude >= -125, longitude <= -66.5)
+track_grid <- track_contig |>
+  mutate(
+    lon_bin = floor(longitude / 1.5) * 1.5 + 0.75,
+    lat_bin = floor(latitude  / 1.5) * 1.5 + 0.75
+  ) |>
+  group_by(lon_bin, lat_bin) |>
+  summarise(
+    n_track = n(),
+    n_hot = sum(temp >= 90, na.rm = TRUE),
+    n_temp = sum(!is.na(temp)),
+    share_hot = n_hot / n_temp,
+    .groups = "drop"
+  ) |>
+  filter(n_track >= 5)
+grid_cov_pct <- round(100 * sum(track_grid$n_track) / max(nrow(track_contig), 1))
 ```
 
 ```{r}
@@ -29,137 +87,372 @@ cat("**Rail network not loaded yet.** Run `railmetry refresh`, then render again
 knitr::knit_exit()
 ```
 
-```{r}
-acc <- acc |>
-  mutate(group = case_when(grepl("^T1", primary_cause_code) ~ "Track geometry",
-                           grepl("^T2", primary_cause_code) ~ "Rail and joints",
-                           TRUE ~ "Everything else"),
-         temp = ifelse(temperature_f >= -60 & temperature_f <= 130, temperature_f, NA),
-         band = cut(temp, c(-Inf, 10, 32, 60, 80, 90, Inf), right = FALSE,
-                    labels = c("below 10", "10-31", "32-59", "60-79", "80-89", "90+")))
-```
+> **In 90°F+ weather, track-geometry problems such as heat kinks and wide gauge make up `r sprintf("%.1f%%", 100 * g["90+"])` (about 1 in `r round(1 / g["90+"])`) of all reported rail accidents, compared with `r sprintf("%.1f%%", 100 * g["60–79"])` (about 1 in `r round(1 / g["60–79"])`) in mild 60–79°F weather. In extreme cold (below 10°F), broken rails and joints nearly double their share (`r sprintf("%.1f%%", 100 * r["Below 10"])` vs. `r sprintf("%.1f%%", 100 * r["60–79"])` in mild weather). But these are shares of reported accidents, not accident risks: without normal-day weather and train-traffic exposure, we cannot yet say how much heat or cold raises the chance of an accident.**
 
-## Heat, cold and track failures
+This page pairs **`r format(n_all_valid, big.mark = ",")` FRA rail accident reports** (2012 through `r max_dt`) with the Bureau of Transportation Statistics (BTS) North American Rail Network (`NARN`). It is explicitly an **early findings** note: it documents how track-failure *shares* move with reported temperature, maps aggregated regional patterns without naming individual railroad subdivisions, and tests whether past hot-weather accidents can beat a naive corridor-length rule.
 
-Accidents since 2012.
+## Heat, cold, and track-failure shares
+
+Each bar below shows the **share of all reported FRA accidents** within each reported ambient temperature band whose primary cause is either **track geometry** (`T1` codes: buckled/sun-kinked track, wide gauge, alignment and cross-level faults) or **rail and joints** (`T2` codes: broken rail, weld failures, joint-bar defects).
 
 ```{r}
-#| fig-cap: "Of the accidents reported in each temperature band, the share caused by each kind of track fault."
-acc |> filter(!is.na(band)) |> count(band, group) |> group_by(band) |>
-  mutate(share = n / sum(n), total = sum(n)) |> ungroup() |> filter(group != "Everything else") |>
-  ggplot(aes(band, share, fill = group)) + geom_col(position = "dodge") +
-  scale_y_continuous(labels = scales::percent) +
-  labs(x = "Temperature at the accident (°F)", y = "Share of accidents", fill = NULL) +
-  theme_minimal() + theme(legend.position = "top")
+#| label: fig-temp-shares
+#| fig-height: 4.2
+#| fig-cap: "Share of all reported FRA rail accidents since 2012 attributed to track-geometry faults (T1) or rail-and-joint faults (T2), grouped by the ambient temperature written on the accident report. These are shares of reported accidents, not accident rates per train-mile."
+temp_plot <- acc |>
+  filter(!is.na(band)) |>
+  count(band, group) |>
+  group_by(band) |>
+  mutate(share = n / sum(n), total = sum(n)) |>
+  ungroup() |>
+  filter(group != "Everything else") |>
+  mutate(group = factor(group, levels = c("Track geometry (T1)", "Rail and joints (T2)")))
+
+ggplot(temp_plot, aes(band, share, fill = group)) +
+  geom_col(position = position_dodge(width = 0.78), width = 0.7) +
+  geom_text(aes(label = sprintf("%.1f%%", 100 * share)),
+            position = position_dodge(width = 0.78), vjust = -0.45, size = 2.9, colour = "#334155") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0, 0.14))) +
+  scale_fill_manual(values = c("Track geometry (T1)" = "#b2182b",
+                               "Rail and joints (T2)" = "#2166ac")) +
+  labs(
+    x = "Reported ambient temperature at accident (°F)",
+    y = "Share of all reported accidents (%)",
+    fill = "Primary cause group"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
 ```
 
 ```{r}
 #| results: asis
-sh <- acc |> filter(!is.na(band)) |> group_by(band) |>
-  summarise(geom = mean(group == "Track geometry"), rail = mean(group == "Rail and joints"), n = n())
-g <- setNames(sh$geom, sh$band); r <- setNames(sh$rail, sh$band)
-cat("Track-geometry faults (wide gauge, buckled or misaligned rail) are **", round(100 * g["90+"]),
-    "%** of accidents at 90°F and above, against ", round(100 * g["60-79"]), "% at 60-79°F. Rail and joint faults are ",
-    round(100 * r["below 10"]), "% below 10°F against ", round(100 * r["60-79"]), "% at 60-79°F. ",
-    "These are **shares of accidents, not the chance of an accident**: they do not say how many trains ran in each kind of weather.", sep = "")
+cat(sprintf(
+  "Across the **%s** FRA accident reports with valid temperatures since 2012, track-geometry faults rise from **%.1f%%** of all accidents at 60–79°F (n = %s reports in band) to **%.1f%%** at 90°F and above (n = %s). Rail-and-joint faults move in the opposite direction, rising from **%.1f%%** at 60–79°F to **%.1f%%** at 10–31°F (n = %s) and **%.1f%%** below 10°F (n = %s). Again, these are **shares of accidents, not the likelihood of an accident**: they cannot distinguish a rise in track-failure risk from a drop in other accident types or differences in how many trains ran in extreme weather.",
+  format(n_all_valid, big.mark = ","),
+  100 * g["60–79"], format(sh$n_all[sh$band == "60–79"], big.mark = ","),
+  100 * g["90+"],   format(sh$n_all[sh$band == "90+"], big.mark = ","),
+  100 * r["60–79"],
+  100 * r["10–31"], format(sh$n_all[sh$band == "10–31"], big.mark = ","),
+  100 * r["Below 10"], format(sh$n_all[sh$band == "Below 10"], big.mark = ",")
+))
 ```
 
-## By subdivision
+## Regional geography of hot-weather track accidents
+
+Rather than plotting or ranking individual railroad subdivisions, the map below aggregates all contiguous U.S. track-geometry and rail-joint accidents (`T1` and `T2`, 2012–`r max_yr`) into 1.5° × 1.5° grid cells. Only cells with at least 5 track-caused accidents are shaded so single-accident cells do not distort percentages.
 
 ```{r}
-sec <- acc |> filter(owner %in% rrs, !is.na(subdivision), group != "Everything else")
-by_sec <- sec |> group_by(owner, subdivision) |>
-  summarise(track = n(), hot = sum(temp >= 90, na.rm = TRUE), cold = sum(temp < 20, na.rm = TRUE),
-            lat = median(latitude), lon = median(longitude), .groups = "drop") |>
-  left_join(miles, by = c("owner", "subdivision")) |>
-  mutate(per100 = 100 * track / miles)
-```
-
-```{r}
-#| fig-cap: "Subdivisions with track-caused accidents since 2012. Size: number of accidents. Colour: share of them at 90°F or above."
+#| label: fig-track-map
+#| fig-height: 4.5
+#| fig-cap: !expr 'sprintf("Contiguous U.S. geographic distribution of track-geometry and rail-joint accidents (T1 and T2, 2012 through %s), aggregated into 1.5° × 1.5° grid cells (cells with at least 5 track-caused accidents shown; %d%% of contiguous U.S. track-caused accidents). Tile color shows the share of track-caused accidents in that cell reported at 90°F or above; no individual railroad subdivisions are shown.", max_dt, grid_cov_pct)'
 usa <- map_data("state")
 ggplot() +
-  geom_polygon(data = usa, aes(long, lat, group = group), fill = "grey96", colour = "grey75", linewidth = .2) +
-  geom_point(data = filter(by_sec, track >= 5) |> arrange(hot / track),
-             aes(lon, lat, size = track, colour = hot / track), alpha = .75) +
-  scale_colour_gradient(low = "grey55", high = "#b2182b", labels = scales::percent, name = "At 90°F+") +
-  scale_size_area(max_size = 7, name = "Accidents") +
-  coord_quickmap(xlim = c(-125, -67), ylim = c(24, 50)) + theme_void() + theme(legend.position = "bottom")
+  geom_polygon(data = usa, aes(long, lat, group = group),
+               fill = "#f8fafc", colour = "#cbd5e1", linewidth = 0.25) +
+  geom_tile(data = track_grid, aes(lon_bin, lat_bin, fill = share_hot),
+            width = 1.45, height = 1.45, alpha = 0.88) +
+  geom_polygon(data = usa, aes(long, lat, group = group),
+               fill = NA, colour = "#94a3b8", linewidth = 0.22) +
+  scale_fill_gradientn(
+    colours = c("#bfdbfe", "#fef08a", "#f59e0b", "#dc2626", "#7f1d1d"),
+    limits = c(0, max(track_grid$share_hot, 0.5)),
+    labels = scales::percent_format(accuracy = 1),
+    name = "Share of track-caused accidents at 90°F+ (%)",
+    guide = guide_colorbar(title.position = "top", title.hjust = 0.5,
+                           barwidth = unit(7.5, "cm"), barheight = unit(0.42, "cm"))
+  ) +
+  coord_quickmap(xlim = c(-125, -67), ylim = c(24.5, 49.5)) +
+  theme_void() +
+  theme(legend.position = "bottom",
+        legend.title = element_text(size = 9.5, margin = margin(b = 4)))
 ```
 
-### Most track-caused accidents
+Hot-weather track-accident shares trace the expected climate gradient—highest across the Desert Southwest, Texas, and the Gulf South, and near zero across the northern tier and Northeast—which is another reminder that raw 90°F+ shares reflect regional climate exposure as much as local track vulnerability.
+
+## Main lines vs. terminals: why route-mile rates distort yards
 
 ```{r}
-by_sec |> arrange(desc(track)) |> head(15) |>
-  transmute(Railroad = owner, Subdivision = subdivision, `Track-caused` = track, `At 90°F+` = hot,
-            `Below 20°F` = cold, `Route miles` = round(miles), `Per 100 miles` = round(per100, 1)) |>
-  knitr::kable()
+#| label: region-type-calc
+#| include: false
+is_terminal <- function(x) {
+  u <- toupper(x)
+  grepl("\\b(TERMINAL|TERM|YARD|SWITCH|SWITCHING|BELT|METRO|INDUSTRIAL|SPUR|LEAD)\\b", u, perl = TRUE) &
+    !grepl("\\bDISTRICT\\b", u, perl = TRUE)
+}
+
+us_region <- function(st) {
+  case_when(
+    st %in% c("CT","ME","MA","NH","RI","VT","NJ","NY","PA") ~ "Northeast",
+    st %in% c("IL","IN","MI","OH","WI","IA","KS","MN","MO","NE","ND","SD") ~ "Midwest",
+    st %in% c("DE","FL","GA","MD","NC","SC","VA","DC","WV","AL","KY","MS","TN","AR","LA","OK","TX") ~ "South",
+    st %in% c("AZ","CO","ID","MT","NV","NM","UT","WY","AK","CA","HI","OR","WA") ~ "West",
+    TRUE ~ "Other"
+  )
+}
+
+sec <- acc |> filter(owner %in% rrs, owner_matched, !is.na(subdivision), is_t12)
+
+sub_all <- miles |>
+  filter(owner %in% rrs) |>
+  left_join(
+    sec |>
+      group_by(owner, subdivision) |>
+      summarise(
+        track = n(),
+        hot = sum(temp >= 90, na.rm = TRUE),
+        cold = sum(temp < 20, na.rm = TRUE),
+        temp_n = sum(!is.na(temp)),
+        .groups = "drop"
+      ),
+    by = c("owner", "subdivision")
+  ) |>
+  mutate(
+    track = replace_na(track, 0L),
+    hot = replace_na(hot, 0L),
+    cold = replace_na(cold, 0L),
+    temp_n = replace_na(temp_n, 0L),
+    sub_type = ifelse(is_terminal(subdivision), "Terminal / yard", "Main line"),
+    region = us_region(modal_state)
+  )
+
+reg_type <- sub_all |>
+  group_by(sub_type, region) |>
+  summarise(
+    n_sub = n(),
+    route_miles = sum(miles),
+    track_acc = sum(track),
+    hot_share = sum(hot) / sum(temp_n),
+    cold_share = sum(cold) / sum(temp_n),
+    per100_rm = 100 * sum(track) / sum(miles),
+    .groups = "drop"
+  ) |>
+  arrange(sub_type, region)
+
+type_tot <- sub_all |>
+  group_by(sub_type) |>
+  summarise(
+    region = "All regions",
+    n_sub = n(),
+    route_miles = sum(miles),
+    track_acc = sum(track),
+    hot_share = sum(hot) / sum(temp_n),
+    cold_share = sum(cold) / sum(temp_n),
+    per100_rm = 100 * sum(track) / sum(miles),
+    .groups = "drop"
+  )
+
+ml_rate   <- type_tot$per100_rm[type_tot$sub_type == "Main line"]
+term_rate <- type_tot$per100_rm[type_tot$sub_type == "Terminal / yard"]
 ```
+
+Counting **accidents per 100 route miles** creates a major distortion if terminal and yard subdivisions are mixed with open main lines. A large classification yard or terminal subdivision packs dozens of parallel yard tracks, switches, and continuous low-speed switching movements into a small footprint of center-line *route* miles. Across the four major U.S. Class I networks (`BNSF`, `UP`, `CSXT`, `NS`), terminal/yard subdivisions average **`r sprintf("%.1f", term_rate)` track-caused accidents per 100 route miles**, compared with **`r sprintf("%.1f", ml_rate)` per 100 route miles** on main-line subdivisions—nearly **`r sprintf("%.1fx", term_rate / ml_rate)`** higher purely because route miles undercount yard trackage and switching exposure.
+
+To avoid both that distortion and unfair rankings of individual corridors, **no individual railroad subdivisions are named on this public page**. Instead, the table below groups all **`r format(nrow(sub_all), big.mark = ",")` named Class I subdivisions** by **subdivision type** (Main line vs. Terminal / yard, classified from NARN subdivision naming) and **U.S. Census region**. Researchers who need subdivision-level scripts can reproduce them directly from the open-source repository.
+
+```{r}
+#| label: tbl-region-type
+#| tbl-cap: "Class I track-caused (T1 and T2) accidents since 2012 grouped by subdivision type and U.S. Census region (owner-blind; no individual subdivisions named)."
+fmt_pct <- function(x) ifelse(is.na(x), "—", sprintf("%.1f%%", 100 * x))
+fmt_int <- function(x) format(round(x), big.mark = ",", trim = TRUE)
+
+tab_rows <- bind_rows(
+  reg_type |> filter(sub_type == "Main line"),
+  type_tot |> filter(sub_type == "Main line"),
+  reg_type |> filter(sub_type == "Terminal / yard"),
+  type_tot |> filter(sub_type == "Terminal / yard")
+) |>
+  mutate(
+    is_sub = region == "All regions",
+    Type = ifelse(is_sub, paste0("**", sub_type, "**"), sub_type),
+    Region = ifelse(is_sub, "**All regions**", region),
+    `Subdivisions (count)` = ifelse(is_sub, paste0("**", fmt_int(n_sub), "**"), fmt_int(n_sub)),
+    `Route miles` = ifelse(is_sub, paste0("**", fmt_int(route_miles), "**"), fmt_int(route_miles)),
+    `Track-caused accidents (count)` = ifelse(is_sub, paste0("**", fmt_int(track_acc), "**"), fmt_int(track_acc)),
+    `Track-caused share at 90°F+` = ifelse(is_sub, paste0("**", fmt_pct(hot_share), "**"), fmt_pct(hot_share)),
+    `Track-caused share below 20°F` = ifelse(is_sub, paste0("**", fmt_pct(cold_share), "**"), fmt_pct(cold_share)),
+    `Accidents per 100 route miles*` = ifelse(is_sub, paste0("**", sprintf("%.1f", per100_rm), "**"), sprintf("%.1f", per100_rm))
+  ) |>
+  select(Type, Region, `Subdivisions (count)`, `Route miles`,
+         `Track-caused accidents (count)`, `Track-caused share at 90°F+`, `Track-caused share below 20°F`,
+         `Accidents per 100 route miles*`)
+
+knitr::kable(tab_rows, align = c("l", "l", "r", "r", "r", "r", "r", "r"))
+```
+
+*\*Route-mile & scope caveat:* Restricted to owner-matched Class I accidents so the subdivision table, backtest, and map-matching audit share one consistent verified sample. `Accidents per 100 route miles` divides accident counts by NARN center-line route miles, not total track miles or train-miles; terminal and yard subdivisions compress dense parallel yard tracks and continuous low-speed switching into few route miles, inflating their figure relative to main lines. Table cold shares use a `<20°F` freezing-stress cutoff matching the home-page watch map.
 
 ## Backtest: would a heat watch list have worked?
 
-Stand at the start of each year from 2018. Pick 50 subdivisions using earlier years only, then count
-how many of that year's **hot-weather track accidents** happened on them.
+Stand at the start of each year from 2018 through `r max_yr`. Pick 50 Class I subdivisions using only earlier years, then count how many of that year's **hot-weather (90°F+) track-caused accidents** happened on those 50 subdivisions.
 
 ```{r}
-hot <- function(d) d$temp >= 90 & !is.na(d$temp)
-all_secs <- miles |> filter(owner %in% rrs)
-years <- 2018:max(sec$year)
-res <- bind_rows(lapply(years, function(y) {
-  past <- filter(sec, year < y); now <- filter(sec, year == y); now <- now[hot(now), ]
-  if (!nrow(now)) return(NULL)
-  counts <- function(d) count(d, owner, subdivision)
-  picks <- list(
-    "Most past hot-weather track accidents" = counts(past[hot(past), ]),
-    "Most past track accidents (any weather)" = counts(past),
-    "Longest subdivisions" = transmute(all_secs, owner, subdivision, n = miles))
-  bind_rows(Map(function(name, p) {
-    top <- slice_max(p, n, n = 50, with_ties = FALSE)
-    data.frame(year = y, list = name, cases = nrow(now),
-               caught = nrow(semi_join(now, top, by = c("owner", "subdivision"))))
-  }, names(picks), picks))
-}))
-summ <- res |> group_by(list) |> summarise(caught = sum(caught), cases = sum(cases)) |>
-  mutate(share = caught / cases) |> arrange(desc(share))
-summ |> transmute(`Watch list` = list, `Caught` = caught, `Hot-weather track accidents` = cases,
-                  Share = paste0(round(100 * share), "%")) |> knitr::kable()
+#| label: backtest-calc
+run_bt <- function(use_rrs) {
+  sec_use <- acc |> filter(owner %in% use_rrs, owner_matched, !is.na(subdivision), is_t12)
+  hot <- function(d) d$temp >= 90 & !is.na(d$temp)
+  all_secs <- miles |> filter(owner %in% use_rrs)
+  years <- 2018:max(sec_use$year)
+  per_case <- bind_rows(lapply(years, function(y) {
+    past <- filter(sec_use, year < y)
+    now <- filter(sec_use, year == y)
+    now <- now[hot(now), ]
+    if (!nrow(now)) return(NULL)
+    # Principled deterministic tie-breaker (past all-weather track count, then route miles)
+    # so equal low-count ties never break alphabetically by railroad name.
+    all_cnt <- count(past, owner, subdivision, name = "all_n")
+    hot_cnt <- count(past[hot(past), ], owner, subdivision, name = "hot_n")
+    base_tbl <- all_secs |>
+      left_join(all_cnt, by = c("owner", "subdivision")) |>
+      left_join(hot_cnt, by = c("owner", "subdivision")) |>
+      mutate(all_n = replace_na(all_n, 0L), hot_n = replace_na(hot_n, 0L))
+    top_hot <- base_tbl |> arrange(desc(hot_n), desc(all_n), desc(miles)) |> slice_head(n = 50)
+    top_len <- base_tbl |> arrange(desc(miles), desc(all_n)) |> slice_head(n = 50)
+    top_all <- base_tbl |> arrange(desc(all_n), desc(miles)) |> slice_head(n = 50)
+    now |> transmute(
+      reportkey, year = y,
+      hit_hot = paste(owner, subdivision) %in% paste(top_hot$owner, top_hot$subdivision),
+      hit_len = paste(owner, subdivision) %in% paste(top_len$owner, top_len$subdivision),
+      hit_all = paste(owner, subdivision) %in% paste(top_all$owner, top_all$subdivision)
+    )
+  }))
+  n_tot <- nrow(per_case)
+  b_dis <- sum(per_case$hit_hot & !per_case$hit_len)
+  c_dis <- sum(!per_case$hit_hot & per_case$hit_len)
+  # Paired-difference SE for binary indicators on the identical cases + exact McNemar p-value
+  se_paired <- sqrt((b_dis + c_dis) - (b_dis - c_dis)^2 / max(n_tot, 1)) / max(n_tot, 1)
+  p_mcnemar <- if (b_dis + c_dis > 0) binom.test(b_dis, b_dis + c_dis, 0.5)$p.value else 1.0
+  summ <- tibble(
+    list = c(
+      "Most past hot-weather track accidents (90°F+)",
+      "Longest subdivisions (route miles only)",
+      "Most past track accidents (any weather)"
+    ),
+    caught = c(sum(per_case$hit_hot), sum(per_case$hit_len), sum(per_case$hit_all)),
+    cases  = n_tot
+  ) |> mutate(share = caught / cases) |> arrange(desc(caught))
+  list(n_sub = nrow(all_secs), summ = summ, b_dis = b_dis, c_dis = c_dis,
+       moe_paired = 1.96 * se_paired, p_mcnemar = p_mcnemar)
+}
+
+bt_all  <- run_bt(rrs)
+bt_nons <- run_bt(c("BNSF", "UP", "CSXT"))
+summ    <- bt_all$summ
+
+summ |>
+  transmute(
+    `Watch-list rule (top 50 subdivisions)` = list,
+    `Caught (accident count)` = caught,
+    `Hot-weather track accidents (count)` = cases,
+    `Share of hot-weather track accidents caught` = paste0(round(100 * share), "%")
+  ) |>
+  knitr::kable(align = c("l", "r", "r", "r"))
 ```
 
 ```{r}
 #| results: asis
-s <- setNames(summ$share, summ$list)
-h <- s["Most past hot-weather track accidents"]
-rival <- max(s[names(s) != "Most past hot-weather track accidents"])
-n <- summ$cases[1]
-noise <- 2 * sqrt(h * (1 - h) / n)          # rough 95% margin on a share from n cases
-cat("**Verdict.** Fifty of ", format(nrow(all_secs), big.mark = ","), " subdivisions is only ",
-    round(100 * 50 / nrow(all_secs)), "% of them, yet heat history caught ", round(100 * h),
-    "% of later hot-weather track accidents. The best alternative list caught ", round(100 * rival), "%. ",
-    if (abs(h - rival) <= noise) paste0("With only ", n, " cases, a gap that size could easily be chance, so this does not show that heat history is the better guide.")
-    else if (h > rival) "The gap is larger than chance would easily explain, so hot-weather trouble spots look distinct."
-    else "A simpler list did clearly better than heat history.", sep = "")
+row_h <- summ |> filter(grepl("hot-weather", list))
+row_l <- summ |> filter(grepl("Longest", list))
+row_a <- summ |> filter(grepl("any weather", list))
+
+nons_h <- bt_nons$summ |> filter(grepl("hot-weather", list))
+nons_l <- bt_nons$summ |> filter(grepl("Longest", list))
+
+gap <- row_h$caught - row_l$caught
+n_cases <- row_h$cases
+
+cat(sprintf(
+  "**Headline finding:** Out of **%d owner-matched hot-weather track accidents** (2018 through %s), picking the 50 subdivisions with the most past hot-weather track accidents (breaking ties by total past track accidents, then route miles) caught **%d (%d%%)**, compared with **%d (%d%%)** for simply picking the 50 longest subdivisions (and **%d**, or **%d%%**, for picking the 50 with the most past track accidents in any weather). **A list built only from subdivision length does about as well as one built from heat history, which shows the heat list mostly finds big, busy lines where accidents of every kind happen—explaining why the missing weather-and-traffic denominator matters.**\n\n",
+  n_cases, max_dt, row_h$caught, round(100 * row_h$share),
+  row_l$caught, round(100 * row_l$share),
+  row_a$caught, round(100 * row_a$share)
+))
+
+cat(sprintf(
+  "*Statistical and sensitivity caveat:* With %d hot-weather cases across %s subdivisions (50 subdivisions is only %d%% of the network), the %d-accident difference (%+.1f percentage points; paired 95%% margin ±%.1f pp, exact McNemar p = %.2f) could easily be chance. Excluding Norfolk Southern (as a sensitivity check in case NS's low text-agreement rate reflects snapping or district-granularity differences) gives the same verdict: heat history caught %d vs. %d for longest subdivisions out of %d hot-weather track accidents.",
+  n_cases, format(bt_all$n_sub, big.mark = ","), round(100 * 50 / bt_all$n_sub),
+  abs(gap), 100 * (row_h$share - row_l$share), 100 * bt_all$moe_paired, bt_all$p_mcnemar,
+  nons_h$caught, nons_l$caught, nons_h$cases
+))
 ```
 
-## How good is the matching?
+## How good is the map matching?
+
+To check how faithfully FRA accident coordinates snap onto the BTS NARN rail network, we compare the subdivision name written on the FRA report against the NARN subdivision name on the matched track segment (for Class I reports that record a subdivision name and match the railroad owner), alongside the physical snap distance in meters.
 
 ```{r}
-norm <- function(x) gsub("[^A-Z0-9]", "", gsub("\\(.*?\\)|\\b(SUBDIVISION|SUBDIV|SUB|DISTRICT|DIST|DIVISION|DIV|LINE|BRANCH)\\b", "", toupper(x), perl = TRUE))
-v <- acc |> filter(owner %in% rrs, owner_matched, !is.na(subdivision), !is.na(reported_subdivision)) |>
-  mutate(a = norm(subdivision), b = norm(reported_subdivision),
-         agree = a != "" & b != "" & (mapply(grepl, a, b, MoreArgs = list(fixed = TRUE)) |
-                                      mapply(grepl, b, a, MoreArgs = list(fixed = TRUE))))
-v |> group_by(Railroad = owner) |>
-  summarise(`Reports naming a subdivision` = n(), `Map agrees` = paste0(round(100 * mean(agree)), "%")) |>
-  knitr::kable()
+#| label: matching-audit
+norm <- function(x) {
+  gsub("[^A-Z0-9]", "",
+       gsub("\\(.*?\\)|\\b(SUBDIVISION|SUBDIV|SUB|DISTRICT|DIST|DIVISION|DIV|LINE|BRANCH)\\b",
+            "", toupper(x), perl = TRUE))
+}
+
+v <- acc |>
+  filter(owner %in% rrs, owner_matched, !is.na(subdivision), !is.na(reported_subdivision)) |>
+  mutate(
+    a = norm(subdivision),
+    b = norm(reported_subdivision),
+    agree = a != "" & b != "" & (
+      mapply(grepl, a, b, MoreArgs = list(fixed = TRUE)) |
+      mapply(grepl, b, a, MoreArgs = list(fixed = TRUE))
+    )
+  )
+
+ns_v <- v |> filter(owner == "NS")
+ns_mis <- ns_v |> filter(!agree)
+ns_pct_25m <- mean(ns_mis$dist_m <= 25, na.rm = TRUE)
+ns_div_pat <- "^(ALABAMA|BLUE RIDGE|CENTRAL|COASTAL|DEARBORN|GEORGIA|GREAT LAKES|GULF|HARRISBURG|ILLINOIS|KEYSTONE|LAKE|MIDWEST|PIEDMONT|PITTSBURGH|POCAHONTAS|VIRGINIA)(\\s+DIV(ISION)?)?$"
+ns_pct_div <- mean(grepl(ns_div_pat, toupper(ns_mis$reported_subdivision), perl = TRUE))
+ns_pct_trm <- mean(grepl("(TERMINAL|YARD)", toupper(ns_mis$reported_subdivision), perl = TRUE))
+
+v |>
+  group_by(owner) |>
+  summarise(
+    reports = n(),
+    agree_pct = mean(agree),
+    med_dist_m = median(dist_m, na.rm = TRUE),
+    pct_within_25m = mean(dist_m <= 25, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  transmute(
+    Railroad = ifelse(owner == "NS", "NS*", owner),
+    `Reports naming a subdivision (count)` = format(reports, big.mark = ","),
+    `Text name agrees (%)` = sprintf("%.0f%%", 100 * agree_pct),
+    `Median snap distance (m)` = sprintf("%.1f", med_dist_m),
+    `Snapped within 25 m (%)` = sprintf("%.1f%%", 100 * pct_within_25m)
+  ) |>
+  knitr::kable(align = c("l", "r", "r", "r", "r"))
 ```
 
-Where a report names its subdivision, this is how often the map match gives the same name. A low
-figure can mean different naming as well as a wrong match.
+```{r}
+#| results: asis
+cat(sprintf(
+  "*\\*NS naming caveat (hand-audit finding — why NS text agreement is %.0f%%):* Auditing NS disagreements by hand shows this is overwhelmingly a **naming-convention difference, not a spatial mismatch**. Even NS text disagreements snap within 25 m **%.1f%%** of the time (median **%.1f m** vs. **%.1f m** for matches—tighter than BNSF or UP overall). In **%.0f%%** of NS text disagreements, FRA's subdivision field records a broad NS **operating division** while NARN stores the finer-grained **district or line** name—especially in 2012–2017, before NS began reporting district names more frequently. Another **%.0f%%** report a terminal or yard label snapping directly onto the adjacent NARN main-line district. Together, division and terminal naming conventions account for **%.0f%%** of NS disagreements. Because spatial snapping is accurate and this page aggregates by region and subdivision type rather than railroad-named lists, NS is retained in the regional summary with this naming caveat flagged.",
+  100 * mean(ns_v$agree),
+  100 * ns_pct_25m,
+  median(ns_mis$dist_m, na.rm = TRUE),
+  median(ns_v$dist_m[ns_v$agree], na.rm = TRUE),
+  100 * ns_pct_div,
+  100 * ns_pct_trm,
+  100 * (ns_pct_div + ns_pct_trm)
+))
+```
 
 ## Limits
 
-- Accident locations are usable from about 2012; earlier reports mostly record `0, 0`.
-- Subdivision names come from the network map, which leaves many segments unnamed.
-- Temperature is the value written on the accident report.
-- To estimate the **likelihood** of an accident, the next step is hourly weather (NOAA) for ordinary
-  days at the same places, compared with accident days.
+- **Shares, not accident rates:** Everything above measures *shares of reported accidents* or *accidents per 100 route miles*. Without daily weather exposure and train-miles on ordinary non-accident days, we cannot measure how much extreme heat or cold increases accident probability per train-mile.
+- **Coordinate coverage starts around 2012:** Earlier FRA accident reports mostly record `0, 0` coordinates and cannot be placed on the rail network.
+- **Incomplete subdivision labels:** Subdivision names come from BTS NARN, which leaves many yard tracks, sidings, and short-line segments unnamed; only `r format(nrow(sec), big.mark = ",")` of `r format(n_t12_all, big.mark = ",")` nationwide `T1`/`T2` accidents map onto a named Class I subdivision.
+- **Self-reported temperatures:** Temperatures are the values written on FRA accident reports rather than standardized weather-station observations, and they do not capture rail temperature (which can run 20–35°F above ambient air temperature in direct sun) or rapid overnight-to-afternoon temperature swings.
+- **Route miles vs. track miles:** As shown above, NARN route miles compress multi-track classification yards into short center-line distances, inflating accidents per 100 route miles in terminal subdivisions.
+
+## What would answer the question
+
+Turning these early accident-share patterns into actual estimates of **weather-driven derailment risk** requires the missing denominator: what weather and traffic look like on **ordinary days when no accident happens**. Specifically, Phase 4's temperature-swing analysis will need to:
+
+1. **Pair every corridor with daily and hourly NOAA/PRISM weather across all non-accident days**, enabling a case-crossover or panel comparison of ambient highs, cold snaps, and rapid 24-hour temperature swings on accident days versus matched non-accident days at the same location.
+2. **Add train-mile and traffic-volume exposure** (combining FRA/BTS corridor traffic proxies and STB operational volume) so main lines and terminals can be evaluated per unit of train movement rather than per center-line route mile.
+3. **Separate seasonal climate baselines from acute thermal stress**, testing whether sudden spring heat spikes above a corridor's neutral rail-laying temperature—or sharp winter freezes—predict track-geometry and broken-rail failures better than raw temperature alone.
+
+*Related:* explore grade-crossing and track safety monitors in [Safety](safety.qmd), or browse finished out-of-sample studies in [Research](research.qmd).

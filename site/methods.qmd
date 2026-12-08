@@ -1,39 +1,11 @@
 ---
 title: "How it works"
+subtitle: "Architecture, official federal sources, glossary, and reproducibility for Railmetry."
 ---
 
-## Principles
-
-- **Official sources only**, through official APIs or bulk downloads. One exception: STB's weekly
-  spreadsheets have no API, so their links are read from its web page and each file is fetched once.
-- Raw records are stored with provenance (source, upstream version, fetch time, and exact `$select`
-  column lists for slim Socrata pulls); typed tables are derived in SQL so every number traces back.
-- Every pull is validated: schema drift or a suspiciously small download aborts the load and keeps
-  the previous data.
-- Model outputs are versioned in `mart.model_run` with explicit data as-of dates and parameters so
-  pages render identical, audited numbers without re-fitting during site builds.
-
-## Sources
-
-| Source | Provider | Used for | Status |
-|---|---|---|---|
-| Rail equipment accidents (Form 54) | FRA | Derailments, damage, hazmat release | Loaded |
-| Highway-rail incidents (Form 57) | FRA | Crossing collisions | Loaded |
-| Crossing inventory, current (Form 71 `m2f8-22s6`) | FRA | Current crossing attributes and exposure | Loaded |
-| Crossing inventory, revision history (Form 71 `vhwz-raag`) | FRA | Point-in-time as-of snapshots and field-churn audit | Loaded |
-| Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online | Loaded |
-| North American Rail Network lines (US) | BTS | Track owner and subdivision | Loaded |
-| 7-day forecast (api.weather.gov) | National Weather Service | Home page map | Loaded |
-| Weekly EP 724 filings (one spreadsheet per railroad per week) | STB | Speed and dwell as filed, for the service backtest | Loaded |
-| Daily weather (PRISM / gridMET / NOAA stations) | NOAA / OSU | Thermal-shock track failure model | Planned |
-| Disaster declarations | FEMA | Disruption overlay | Loaded |
-| Fatality Analysis Reporting System | NHTSA | Crash linkage study | Loaded |
-
-## What is loaded
-
 ```{r}
-#| echo: false
-library(dplyr); library(ggplot2); library(jsonlite)
+#| include: false
+library(dplyr)
 con <- railmetry::rk_connect()
 counts <- DBI::dbGetQuery(con, "
   SELECT 'Rail accidents' AS \"Records\", count(*)::int AS \"Rows\" FROM clean.fra_accidents
@@ -46,166 +18,125 @@ counts <- DBI::dbGetQuery(con, "
   UNION ALL SELECT 'Rail network segments', count(*)::int FROM clean.narn_lines
   UNION ALL SELECT 'Disaster declarations', count(*)::int FROM clean.fema_declarations
   UNION ALL SELECT 'Fatal road crashes', count(*)::int FROM clean.fars_crashes")
-runs <- DBI::dbGetQuery(con, "
-  SELECT run_id, variant, data_as_of, metrics::text AS metrics
-  FROM mart.model_run WHERE model_family = 'crossing_risk' ORDER BY variant")
-evals <- DBI::dbGetQuery(con, "
-  SELECT r.variant, e.model, e.top_share, e.capture, e.n_crossings
-  FROM mart.crossing_model_eval e JOIN mart.model_run r USING (run_id)
-  WHERE r.model_family = 'crossing_risk' AND abs(e.top_share - 0.10) < 1e-6")
-churn <- DBI::dbGetQuery(con, "
-  SELECT field_name, bucket, n_revised_no_crash, churn_no_crash, n_revised_after_crash,
-         churn_after_crash, churn_ratio, null_rate_pre2015, null_rate_post2015
-  FROM mart.crossing_churn_audit ORDER BY churn_ratio DESC NULLS LAST")
+last_ref <- DBI::dbGetQuery(con, "
+  SELECT max(fetched_at)::date AS last_loaded
+  FROM public.refresh_log WHERE status = 'loaded'")
+last_model <- DBI::dbGetQuery(con, "SELECT max(data_as_of) AS as_of FROM mart.model_run")
 DBI::dbDisconnect(con)
+
+ref_date <- if (!is.na(last_ref$last_loaded[1])) last_ref$last_loaded[1] else last_model$as_of[1]
+```
+
+**Railmetry** is an independent, open-source U.S. rail analytics platform that ingests official
+public datasets from the FRA, STB, BTS, NHTSA, FEMA, and NWS into a typed Postgres/PostGIS
+warehouse. On top of that foundation, it publishes two kinds of work: live operational and safety
+dashboards under **Operations** and **Safety**, and finished validation studies under **Research**.
+**Updated weekly** (automated refresh of STB service metrics, FRA safety tables, and NWS 7-day
+forecasts); **last data refresh: `r format(as.Date(ref_date), "%b %d, %Y")`** *(site built
+`r format(Sys.Date(), "%b %d, %Y")`)*.
+
+## Principles
+
+- **Official sources only**, through official APIs or bulk downloads. One exception: STB's weekly
+  spreadsheets have no API, so their links are read from its web page and each file is fetched once.
+- **Full provenance:** raw records are stored with source version, fetch time, and exact `$select`
+  column lists; typed `clean.*` and `mart.*` tables are derived in SQL so every number traces back.
+- **Fail-closed validation:** schema drift or a suspiciously small download aborts the load and
+  keeps the previous data intact.
+- **Versioned model runs:** outputs are persisted in `mart.model_run` with explicit `data_as_of`
+  dates and parameters so pages render audited numbers without re-fitting during site builds.
+- **Leak-free temporal splits:** crossing risk and capital-allocation models use point-in-time
+  snapshots reconstructed from 5.06M historical FRA Form 71 revisions so post-crash upgrades never
+  leak backward. See the full [4-stage look-ahead decomposition and 17-field churn audit](pages/crossing-risk.qmd#how-much-did-look-ahead-flatter-the-model).
+
+## Sources & what is loaded
+
+| Source | Provider | Used for | Status |
+|---|---|---|---|
+| Rail equipment accidents (Form 54) | FRA | Derailments, damage, track & weather | Loaded |
+| Highway-rail incidents (Form 57) | FRA | Crossing collisions & severity valuation | Loaded |
+| Crossing inventory, current (Form 71 `m2f8-22s6`) | FRA | Current crossing attributes and exposure | Loaded |
+| Crossing inventory, revision history (Form 71 `vhwz-raag`) | FRA | Point-in-time as-of snapshots and churn audit | Loaded |
+| Weekly rail service metrics (EP 724) | STB | Train speed, terminal dwell, cars online | Loaded |
+| Weekly EP 724 filings (per-railroad spreadsheets) | STB | Speed and dwell as filed, for the service backtest | Loaded |
+| North American Rail Network lines (US) | BTS | Track owner and subdivision geometry | Loaded |
+| 7-day forecast (`api.weather.gov`) | NWS | Home page weather watch map | Loaded |
+| Disaster declarations (OpenFEMA) | FEMA | Multi-state weather disruption overlay | Loaded |
+| Fatality Analysis Reporting System (FARS) | NHTSA | Fatal crossing crash linkage study | Loaded |
+| Daily weather (PRISM / gridMET / NOAA stations) | NOAA / OSU | Phase 4 normal-day track exposure denominator | Planned |
+
+```{r}
 knitr::kable(counts, format.args = list(big.mark = ","))
 ```
 
-## How much did look-ahead flatter the model?
+## Glossary {#glossary}
 
-A crossing risk model trained on *today's* FRA inventory inherits two distortions: (1) an unfiltered
-inventory mixes public at-grade crossings with ~76K private crossings and ~39.5K grade-separated
-bridges/tunnels, and (2) current fields reflect upgrades and paperwork updates recorded *after*
-historical crashes.
-
-To separate those effects cleanly, we reconstructed field-wise point-in-time snapshots as of
-`2014-12-31` (before the `2015–2021` training window) and `2021-12-31` (before the `2022–2025` test
-window) from all 5.06M historical Form 71 revisions (`vhwz-raag` union `m2f8-22s6`), carrying
-forward each field's latest non-null value so partial railroad-only updates never erase highway
-fields. Stages 2, 3, and 4 below are scored on the **exact same `2021-12-31` public at-grade test
-set** (`127,023` crossings, `7,545` collisions); Stage 1 is shown separately as what the original
-unfiltered setup reported.
-
-```{r}
-#| label: fig-lookahead
-#| fig-cap: "Top-10% held-out collision capture (XGBoost) across model stages. Stages 2-4 share the identical 127K public at-grade test set (error bars: 95% paired bootstrap CIs); Stage 1 reflects the original 242K all-open population."
-get_b <- function(var) {
-  row <- runs[runs$variant == var, ]
-  if (!nrow(row)) return(NULL)
-  m <- fromJSON(row$metrics[1])
-  if (!is.null(m$bootstrap_capture)) {
-    bc <- as.data.frame(m$bootstrap_capture)
-    bc[bc$model == "xgb" & abs(bc$top - 0.10) < 1e-6, ]
-  } else NULL
-}
-s1_cap <- evals$capture[evals$variant == "stage1_original_all_open" & evals$model == "xgb"][1]
-b2 <- get_b("stage2_current_public_atgrade")
-b3 <- get_b("stage3_asof_public_atgrade")
-b4 <- get_b("stage4_asof_structural")
-b_exp <- {
-  m4 <- fromJSON(runs$metrics[runs$variant == "stage4_asof_structural"][1])
-  bc <- as.data.frame(m4$bootstrap_capture)
-  bc[bc$model == "exposure_only" & abs(bc$top - 0.10) < 1e-6, ]
-}
-
-stage_df <- data.frame(
-  Stage = factor(c(
-    "Stage 1: Original setup\n(242K all open, incl. bridges)",
-    "Exposure-only baseline\n(127K public at-grade, as-of)",
-    "Stage 2: Current snapshot\n(127K public at-grade, leaky)",
-    "Stage 3: As-of snapshots\n(127K public at-grade, wd_code)",
-    "Stage 4: As-of + structure\n(127K public at-grade, leak-free)"
-  ), levels = rev(c(
-    "Stage 1: Original setup\n(242K all open, incl. bridges)",
-    "Stage 2: Current snapshot\n(127K public at-grade, leaky)",
-    "Stage 3: As-of snapshots\n(127K public at-grade, wd_code)",
-    "Stage 4: As-of + structure\n(127K public at-grade, leak-free)",
-    "Exposure-only baseline\n(127K public at-grade, as-of)"
-  ))),
-  capture = c(s1_cap, b_exp$capture, b2$capture, b3$capture, b4$capture),
-  ci_lo   = c(NA, b_exp$ci_lo, b2$ci_lo, b3$ci_lo, b4$ci_lo),
-  ci_hi   = c(NA, b_exp$ci_hi, b2$ci_hi, b3$ci_hi, b4$ci_hi),
-  group   = c("Original population", "Benchmark", "Leaky features", "Leak-free", "Leak-free")
-)
-ggplot(stage_df, aes(Stage, capture, fill = group)) +
-  geom_col(width = 0.65) +
-  geom_errorbar(aes(ymin = ci_lo, ymax = ci_hi), width = 0.2, na.rm = TRUE) +
-  geom_text(aes(label = sprintf("%.1f%%", 100 * capture)), hjust = -0.2, size = 3.5) +
-  coord_flip(ylim = c(0, 0.56)) +
-  scale_y_continuous(labels = scales::percent) +
-  scale_fill_manual(values = c("Original population" = "#9ca3af", "Benchmark" = "#64748b",
-                               "Leaky features" = "#d97706", "Leak-free" = "#1d4ed8")) +
-  labs(x = NULL, y = "Held-out 2022-2025 collisions captured in top 10%", fill = NULL) +
-  theme_minimal() + theme(legend.position = "top")
-```
-
-```{r}
-#| results: asis
-m4 <- fromJSON(runs$metrics[runs$variant == "stage4_asof_structural"][1])
-diffs <- as.data.frame(m4$paired_bootstrap_diffs)
-d23 <- diffs[diffs$model_a == "s2_xgb" & diffs$model_b == "s3_xgb" & abs(diffs$top - 0.10) < 1e-6, ]
-d43 <- diffs[diffs$model_a == "s4_xgb" & diffs$model_b == "s3_xgb" & abs(diffs$top - 0.10) < 1e-6, ]
-d42 <- diffs[diffs$model_a == "s4_xgb" & diffs$model_b == "s2_xgb" & abs(diffs$top - 0.10) < 1e-6, ]
-
-cat(sprintf(
-  "- **Stage 1 (%.1f%%):** Original all-open model; ~39.5K grade-separated bridges/tunnels and ~76K private crossings made ranking the top 10%% look artificially easy.\n",
-  100 * s1_cap
-))
-cat(sprintf(
-  "- **Stage 2 → Stage 3 (%.1f%% → %.1f%%):** Removing future look-ahead on the identical 127K test set lowered top-10%% capture by **%.1f percentage points** (95%% paired bootstrap CI %.1f to %.1f pp)—proving current-snapshot leakage was real.\n",
-  100 * b2$capture, 100 * b3$capture, 100 * d23$diff, 100 * d23$ci_lo, 100 * d23$ci_hi
-))
-cat(sprintf(
-  "- **Stage 3 → Stage 4 (%.1f%% → %.1f%%):** Adding point-in-time structural Form 71 features (timetable speed, main tracks, lanes, land use, nearby intersection, pavement) raised top-10%% capture by **+%.1f pp** (95%% CI +%.1f to +%.1f pp), matching leaky Stage 2 (%+.1f pp, 95%% CI %+.1f to %+.1f pp) with zero future information.\n",
-  100 * b3$capture, 100 * b4$capture, 100 * d43$diff, 100 * d43$ci_lo, 100 * d43$ci_hi,
-  100 * d42$diff, 100 * d42$ci_lo, 100 * d42$ci_hi
-))
-```
-
-### Empirical field-churn audit (crash vs. no-crash)
-
-To measure which Form 71 fields actually change *in reaction to crashes*, we compared `2021-12-31`
-snapshot values against current values across the `119,837` public, at-grade crossings that
-received at least one post-2021 revision, split by whether the crossing had a `2015–2021` collision.
-
-```{r}
-churn |> transmute(
-  Field = field_name,
-  `Churn (no crash)` = sprintf("%.2f%%", 100 * churn_no_crash),
-  `Churn (after crash)` = sprintf("%.2f%%", 100 * churn_after_crash),
-  `Ratio` = sprintf("%.2fx", churn_ratio),
-  `Null % (2014)` = sprintf("%.1f%%", 100 * null_rate_pre2015),
-  `Null % (2021)` = sprintf("%.1f%%", 100 * null_rate_post2015)
-) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r"))
-```
-
-- **Reactive protection vs. stable structure:** Quiet zones (`whistle_ban`, `3.67x`),
-  `gate_configuration` (`2.31x`), `channel_median` (`2.02x`), and `wd_code` (`1.38x`) all change
-  more frequently after crashes, whereas physical roadway attributes (`crossing_angle`,
-  `development_type`, `highway_near`, `highway_paved`) sit near `1x`.
-- **Why `wd_code` replaced `gate_configuration`:** FRA revised Form 71 around 2015; `gate_configuration`
-  is `99.1%` null on `2014-12-31` snapshots (`64.3%` in 2021), while `wd_code` has `0.0%` nulls in
-  both eras.
-- **Post-crash records reviews:** Some elevated post-crash churn—notably `trains_per_day` updating
-  on `51.8%` of crashed crossings vs. `35.5%` of others—likely reflects post-incident paperwork
-  reviews rather than physical changes on the ground; static-field ratios near `1x` suggest this
-  effect on structural features is modest.
-- **Closures and survivorship bias:** Contrary to the common assumption that closures remove the
-  highest-risk crossings, crashed crossings actually closed *less* often (`0.57x`), and the `7,167`
-  public at-grade crossings closed during `2015–2021` accounted for only `140` collisions (mostly
-  low-traffic lines; `205` additional crossings closed and later reopened). Only `91` crossings in
-  the `2014-12-31` snapshot (`0.07%`) relied solely on `1970-01-01` sentinel dates.
+- **AADT (Annual Average Daily Traffic):** estimated average number of highway vehicles crossing a
+  grade crossing per day in FRA's Form 71 inventory. About half of public counts date from 2014 or
+  earlier.
+- **CMF (Crash Modification Factor):** a multiplier from published highway safety studies (FHWA)
+  giving the expected fraction of crashes remaining after an intervention (e.g., `CMF = 0.25` implies
+  a 75% reduction).
+- **Empirical Bayes (HSM):** Highway Safety Manual calibration that shrinks a regression model's
+  prior prediction toward a crossing's own crash history to reduce regression-to-the-mean bias.
+- **EP 724:** Surface Transportation Board (STB) weekly performance reporting requirement for Class
+  I railroads covering system train speed, terminal dwell, trains held, and cars online.
+- **FARS:** NHTSA's Fatality Analysis Reporting System—the national census of fatal motor-vehicle
+  crashes on public roads.
+- **Form 54 / Form 57 / Form 71:** FRA's three main rail safety tables—Form 54 covers rail equipment
+  accidents/derailments, Form 57 covers highway–rail grade-crossing incidents, and Form 71 is the
+  national grade-crossing inventory (including historical revisions).
+- **Look-ahead leakage:** accidentally using information recorded *after* a cutoff date (such as
+  warning devices installed in response to a crash) when training or scoring a model for earlier
+  years.
+- **MIP (Mixed-Integer Program):** an exact mathematical optimizer (HiGHS) used in the capital
+  allocation study to pick at most one intervention per crossing under a fixed budget.
+- **Point-in-time snapshots:** reconstructed historical copies of the crossing inventory as it stood
+  on a past cutoff date (e.g., `2014-12-31` or `2021-12-31`), built from Form 71 revision history.
+- **Section 130 (`23 U.S.C. § 130`):** FHWA's main federal formula grant program funding railway–
+  highway grade-crossing warning upgrades and closures (with federal closure incentives currently
+  capped at `$100,000` per crossing under `§ 130(i)`).
+- **Terminal dwell:** average hours a railcar sits in a terminal from arrival to departure (excluding
+  scheduled customer loading/unloading), reported weekly under STB EP 724.
 
 ## Known data caveats
 
 - FRA accident coordinates exist for only about a third of Form 54 records; other records are
   located by state and county.
-- Even in point-in-time Form 71 snapshots, **52.4%** of public at-grade AADT traffic counts are
+- Even in point-in-time Form 71 snapshots, **52.4%** of public at-grade AADT traffic counts date
   from `2014` or earlier (`36.0%` pre-2010), so road-traffic exposure is often stale.
 - CPKC replaced separate CP and KCS reporting in 2025, so those series end and a new one begins.
   The STB portal publishes no amendment flag; the loader warns if duplicate weekly keys appear.
 
-## What "risk" means here
+## What "risk" means here {#what-risk-means-here}
 
 A crossing risk score is a model's estimate of expected incident frequency from historical reports.
 It ranks locations for further review. It is not an inspection result or a prediction about a
-specific crossing or event.
+specific crossing or event, and public Railmetry pages publish aggregate summaries rather than
+site-level hit lists.
 
 ## From this demo to a production stack
 
 Postgres/PostGIS plays the warehouse role here (Snowflake or Databricks in an enterprise setting);
 systemd timers stand in for an orchestrator; the dashboards would be Tableau or Power BI. The
-modeling and data-quality logic carries over unchanged.
+modeling, leak-free snapshot reconstruction, and data-quality logic carry over unchanged.
+
+## Reproduce, cite & license
+
+- **Reproduce locally:** Full pipeline setup (Postgres/PostGIS, Python ingestion & optimization via
+  `uv`, R modeling & tests, and Quarto rendering) is documented in the repository
+  [README quick start](https://github.com/theofficejackpot/railmetry#quick-start-local).
+- **License:** Released under the **[MIT License](https://github.com/theofficejackpot/railmetry/blob/main/LICENSE)**.
+  Underlying datasets remain public U.S. federal records from FRA, STB, BTS, NHTSA, FEMA, and NWS.
+- **How to cite:**
+
+  > Railmetry (2026). *Open-source U.S. rail safety and operations analytics* (Version `r format(Sys.Date(), "%Y.%m")`). Retrieved from `https://railmetry.com` and `https://github.com/theofficejackpot/railmetry`.
+
+## About
+
+Railmetry is built and maintained as an independent open-source rail data science portfolio.
+Source code, issue tracking, and reproducible notebooks are hosted at
+[github.com/theofficejackpot/railmetry](https://github.com/theofficejackpot/railmetry).
 
 ::: {.disclaimer}
 Independent project. Not affiliated with any railroad, FRA, STB, or other agency. No railroad

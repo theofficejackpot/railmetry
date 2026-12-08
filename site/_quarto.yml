@@ -27,14 +27,18 @@ website:
             text: Overview
           - href: pages/crossing-risk.qmd
             text: Crossing risk
-          - href: pages/capital-allocation.qmd
-            text: Capital allocation
           - href: pages/track-sections.qmd
             text: Track & weather
-          - href: pages/bearing-trends.qmd
-            text: Hot-bearing trends
+      - text: Research
+        menu:
+          - href: pages/research.qmd
+            text: Overview
+          - href: pages/capital-allocation.qmd
+            text: Capital allocation
           - href: pages/fars-fra-linkage.qmd
             text: Crash linkage
+          - href: pages/bearing-trends.qmd
+            text: Hot-bearing trends
       - href: methods.qmd
         text: How it works
     right:

@@ -34,10 +34,17 @@ cx_run <- DBI::dbGetQuery(con, "
 cx_eval <- if (nrow(cx_run)) DBI::dbGetQuery(con, sprintf(
   "SELECT model, top_share, capture FROM mart.crossing_model_eval WHERE run_id = %s", cx_run$run_id[1]
 )) else data.frame()
-cx_top <- if (nrow(cx_run)) DBI::dbGetQuery(con, sprintf(
-  "SELECT crossing_id, state, latitude, longitude, trains_per_day, pred_xgb, pred_nb, pred_pois
-     FROM mart.crossing_model_scores WHERE run_id = %s ORDER BY pred_xgb DESC LIMIT 150", cx_run$run_id[1]
-)) else data.frame()
+cx_grid <- if (nrow(cx_run)) DBI::dbGetQuery(con, sprintf("
+  WITH top1 AS (
+    SELECT latitude, longitude
+    FROM mart.crossing_model_scores
+    WHERE run_id = %s AND latitude BETWEEN 24.5 AND 49.5 AND longitude BETWEEN -125 AND -66.5
+    ORDER BY pred_xgb DESC LIMIT 1270
+  )
+  SELECT floor(latitude / 1.5) * 1.5 + 0.75 AS lat,
+         floor(longitude / 1.5) * 1.5 + 0.75 AS lon,
+         count(*)::int AS n
+  FROM top1 GROUP BY 1, 2", cx_run$run_id[1])) else data.frame()
 heat <- DBI::dbGetQuery(con, "
   SELECT CASE WHEN temperature_f >= 90 THEN 'hot' ELSE 'mild' END AS band,
          avg((primary_cause_code LIKE 'T1%')::int)::float8 AS share
@@ -45,7 +52,7 @@ heat <- DBI::dbGetQuery(con, "
             FROM clean.fra_accidents WHERE year >= 2012 ORDER BY reportkey) a
    WHERE temperature_f >= 90 AND temperature_f <= 130 OR temperature_f >= 60 AND temperature_f < 80
    GROUP BY 1")
-link <- DBI::dbGetQuery(con, "SELECT recall, precision FROM mart.fars_fra_eval WHERE threshold = 0")
+link <- DBI::dbGetQuery(con, "SELECT recall, precision FROM mart.fars_fra_eval WHERE threshold = -2")
 dwell <- read_stb(con) |>
   filter(measure == "average_terminal_dwell_time", sub_measure != "System",
          railroad_mark %in% c("BNSF", "UP", "CSXT", "NS", "CN")) |>
@@ -156,9 +163,7 @@ terms <- inner_join(now, places, by = "terminal") |>
 cap <- cx_eval |> filter(abs(top_share - 0.10) < 1e-6)
 score <- setNames(cap$capture, cap$model)
 best <- c("pois", "nb", "xgb")[which.max(score[c("pois", "nb", "xgb")])]
-top_cross <- cx_top |>
-  transmute(id = crossing_id, st = state, lat = latitude, lon = longitude,
-            t = trains_per_day, e = round(.data[[paste0("pred_", best)]], 2))
+top_cross <- cx_grid
 
 if (have_map) {
   writeLines(paste0(
@@ -241,7 +246,7 @@ cat("```{=html}\n<script>window.MAP_VERSION = '", format(as.numeric(Sys.time()),
 &nbsp; <span class="sw" style="background:#b2182b"></span>Heat watch (track geometry faults)
 &nbsp; <span class="sw" style="background:#bbb"></span>Neither. Thicker means more trains.
 &nbsp; <span style="color:#e08214">&#9679;</span> Congested yard (bigger is worse), <span style="color:#777">&#9675;</span> normal.
-&nbsp; <span style="color:#6a3d9a">&#9679;</span> 150 crossings with the highest modeled risk. Click anything for detail.</p>
+&nbsp; <span style="color:#6a3d9a">&#9679;</span> Regional density of modeled top-1% crossings (1.5° cells; no individual crossings named). Click anything for detail.</p>
 <details><summary>Tables: congested yards and busiest rail lines under watch</summary>
 <h3>Congested yards</h3><div class="table-responsive"><table id="term-table" class="table table-sm"></table></div>
 <h3>Busiest rail lines under weather watch</h3><div class="table-responsive"><table id="watch-table" class="table table-sm"></table></div>

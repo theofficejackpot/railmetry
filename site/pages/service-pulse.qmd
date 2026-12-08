@@ -8,7 +8,7 @@ title: "Service trends"
 
 Weekly **system-level** average train speed and terminal dwell for the Class I railroads that
 report to the STB (EP 724), with an 8-week baseline forecast, anomaly flags, and a national
-disaster overlay. Updated weekly.
+weather-disaster overlay. Updated weekly.
 
 ```{r}
 #| label: setup
@@ -39,10 +39,83 @@ runs <- raw |>
     key <- g[1, c("railroad_mark", "measure")]
     list(h = cbind(key, out$history), f = cbind(key, out$forecast))
   })
-hist <- bind_rows(lapply(runs, `[[`, "h"))
-fcst <- bind_rows(lapply(runs, `[[`, "f"))
+hist <- bind_rows(lapply(runs, `[[`, "h")) |>
+  mutate(railroad_mark = factor(railroad_mark, levels = rrs))
+fcst <- bind_rows(lapply(runs, `[[`, "f")) |>
+  mutate(railroad_mark = factor(railroad_mark, levels = rrs))
 lab <- c(average_train_speed = "Average train speed (mph)",
          average_terminal_dwell_time = "Terminal dwell (hours)")
+
+# Merge consecutive disaster weeks into contiguous shaded bands so they stay readable
+merge_disaster_runs <- function(wks, start_cut, end_cut) {
+  wks <- sort(unique(wks[wks >= start_cut & wks <= end_cut]))
+  if (!length(wks)) return(data.frame(start = as.Date(character()), end = as.Date(character())))
+  grp <- cumsum(c(TRUE, diff(wks) > 7))
+  tibble(wk = wks, grp = grp) |>
+    group_by(grp) |>
+    summarise(start = min(wk), end = pmin(max(wk) + 7, end_cut), .groups = "drop")
+}
+
+last_obs <- max(hist$period_start)
+cut_2yr  <- last_obs - 730
+cut_2023 <- as.Date("2023-01-01")
+fcst_end <- max(fcst$period_start)
+
+plot_stacked_pulse <- function(meas_code, start_cut, date_brk, date_fmt) {
+  h_sub <- hist |> filter(measure == meas_code, period_start >= start_cut)
+  f_sub <- fcst |> filter(measure == meas_code)
+  ov    <- merge_disaster_runs(fema$wk, start_cut, fcst_end)
+  anom  <- filter(h_sub, anomaly)
+
+  # Anchor the forecast ribbon seamlessly to each railroad's last observed week
+  last_pts <- h_sub |>
+    group_by(railroad_mark) |>
+    slice_max(period_start, n = 1, with_ties = FALSE) |>
+    transmute(railroad_mark, period_start, mean = value, lo80 = value, hi80 = value, lo95 = value, hi95 = value)
+  f_conn <- bind_rows(last_pts, f_sub |> select(railroad_mark, period_start, mean, lo80, hi80, lo95, hi95)) |>
+    arrange(railroad_mark, period_start)
+
+  p <- ggplot()
+  if (nrow(ov) > 0) {
+    p <- p + geom_rect(data = ov, aes(xmin = start, xmax = end, ymin = -Inf, ymax = Inf),
+                       fill = "steelblue", alpha = 0.12)
+  }
+  p +
+    geom_ribbon(data = f_conn, aes(period_start, ymin = lo95, ymax = hi95), fill = "#2563eb", alpha = 0.13) +
+    geom_ribbon(data = f_conn, aes(period_start, ymin = lo80, ymax = hi80), fill = "#2563eb", alpha = 0.24) +
+    geom_line(data = f_conn, aes(period_start, mean), colour = "#1d4ed8", linetype = "dashed", linewidth = 0.9) +
+    geom_line(data = h_sub, aes(period_start, value), colour = "#1e293b", linewidth = 0.85) +
+    geom_point(data = anom, aes(period_start, value), colour = "#dc2626", size = 2.6) +
+    facet_wrap(~ railroad_mark, ncol = 1, scales = "free_y", strip.position = "top") +
+    scale_x_date(date_breaks = date_brk, date_labels = date_fmt, expand = expansion(mult = c(0.01, 0.02))) +
+    coord_cartesian(xlim = c(start_cut, fcst_end)) +
+    labs(
+      x = NULL,
+      y = unname(lab[meas_code]),
+      caption = "Source: STB EP 724, FEMA OpenFEMA. Each railroad uses its own y-axis scale; compare absolute levels in the table above."
+    ) +
+    theme_minimal(base_size = 14) +
+    theme(
+      strip.text = element_text(face = "bold", hjust = 0, size = 12),
+      panel.spacing = unit(0.9, "lines"),
+      plot.caption = element_text(size = 10, colour = "#475569")
+    )
+}
+
+anom_note <- function(meas_code, start_cut) {
+  counts <- hist |>
+    filter(measure == meas_code, period_start >= start_cut) |>
+    group_by(railroad_mark) |>
+    summarise(n_anom = sum(anomaly, na.rm = TRUE), .groups = "drop")
+  none <- as.character(counts$railroad_mark[counts$n_anom == 0])
+  if (length(none) == length(rrs)) {
+    "No railroad had a flagged anomaly (>3.5 robust SDs) in this window."
+  } else if (length(none) > 0) {
+    sprintf("Red points mark anomalies (>3.5 robust SDs); %s had none in this window.", paste(none, collapse = ", "))
+  } else {
+    "Red points mark anomalies (>3.5 robust SDs)."
+  }
+}
 ```
 
 ```{r}
@@ -54,33 +127,72 @@ rk_latest(raw) |>
   arrange(Measure, Railroad) |> knitr::kable()
 ```
 
+### Weekly series & 8-week baseline forecast
+
+Each panel stacks one railroad across a shared calendar axis so simultaneous weather disruptions
+align vertically. Faint blue bands mark consecutive weeks with new FEMA weather-disaster
+declarations in 5+ states; dashed blue lines and shaded bands show the 8-week STL + ETS forecast
+(80% and 95% intervals).
+
+::: {.panel-tabset}
+
+#### Train speed (last 2 years)
+
 ```{r}
-#| label: fig-pulse
+#| label: fig-pulse-speed-2yr
+#| fig-width: 10
 #| fig-height: 9
-#| fig-cap: "Weekly system averages since 2023 with 8-week forecast (80% / 95% bands). Red points are anomalies; shaded columns are weeks with new weather-disaster declarations in 5+ states."
-recent <- hist |> filter(period_start >= as.Date("2023-01-01"))
-ov <- fema |> filter(wk >= as.Date("2023-01-01")) |> mutate(wk_end = wk + 7)
-ggplot() +
-  geom_rect(data = ov, aes(xmin = wk, xmax = wk_end, ymin = -Inf, ymax = Inf),
-            fill = "steelblue", alpha = 0.35) +
-  geom_ribbon(data = fcst, aes(period_start, ymin = lo95, ymax = hi95), alpha = 0.15) +
-  geom_ribbon(data = fcst, aes(period_start, ymin = lo80, ymax = hi80), alpha = 0.25) +
-  geom_line(data = fcst, aes(period_start, mean), linetype = "dashed") +
-  geom_line(data = recent, aes(period_start, value)) +
-  geom_point(data = filter(recent, anomaly), aes(period_start, value), colour = "red3", size = 1.6) +
-  facet_grid(measure ~ railroad_mark, scales = "free_y", labeller = labeller(measure = lab)) +
-  coord_cartesian(xlim = c(as.Date("2023-01-01"), max(fcst$period_start))) +
-  labs(x = NULL, y = NULL, caption = "Source: STB EP 724, FEMA OpenFEMA. 'System' series as reported by each railroad.") +
-  theme_minimal(base_size = 10) + theme(strip.text.y = element_text(size = 8))
+#| column: page
+#| fig-cap: !expr 'paste("Weekly system average train speed (last 2 years) with 8-week forecast (80% / 95% bands). Faint blue bands mark merged multi-state weather-disaster weeks.", anom_note("average_train_speed", cut_2yr))'
+plot_stacked_pulse("average_train_speed", cut_2yr, "6 months", "%b %Y")
 ```
+
+#### Terminal dwell (last 2 years)
+
+```{r}
+#| label: fig-pulse-dwell-2yr
+#| fig-width: 10
+#| fig-height: 9
+#| column: page
+#| fig-cap: !expr 'paste("Weekly system average terminal dwell (last 2 years) with 8-week forecast (80% / 95% bands). Faint blue bands mark merged multi-state weather-disaster weeks.", anom_note("average_terminal_dwell_time", cut_2yr))'
+plot_stacked_pulse("average_terminal_dwell_time", cut_2yr, "6 months", "%b %Y")
+```
+
+#### Since 2023 (4-year view)
+
+```{r}
+#| label: fig-pulse-speed-2023
+#| fig-width: 10
+#| fig-height: 9
+#| column: page
+#| fig-cap: !expr 'paste("Weekly system average train speed since 2023 with 8-week forecast.", anom_note("average_train_speed", cut_2023))'
+plot_stacked_pulse("average_train_speed", cut_2023, "1 year", "%Y")
+```
+
+```{r}
+#| label: fig-pulse-dwell-2023
+#| fig-width: 10
+#| fig-height: 9
+#| column: page
+#| fig-cap: !expr 'paste("Weekly system average terminal dwell since 2023 with 8-week forecast.", anom_note("average_terminal_dwell_time", cut_2023))'
+plot_stacked_pulse("average_terminal_dwell_time", cut_2023, "1 year", "%Y")
+```
+
+:::
 
 ### Latest anomalies
 
 ```{r}
-hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
+#| results: asis
+recent_anom <- hist |> filter(anomaly, period_start >= last_obs - 365) |>
   transmute(Railroad = railroad_mark, Measure = lab[measure], Week = period_start,
             Value = round(value, 1), `Robust z` = round(z, 1)) |>
-  arrange(desc(Week)) |> head(15) |> knitr::kable()
+  arrange(desc(Week)) |> head(15)
+if (nrow(recent_anom) == 0) {
+  cat("*No railroad had a flagged anomaly (>3.5 robust standard deviations) in the last 12 months.*\n")
+} else {
+  print(knitr::kable(recent_anom))
+}
 ```
 
 ### How to read this
@@ -91,7 +203,8 @@ hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
 - **Forecast** = STL + ETS baseline with 80% and 95% intervals. It extrapolates history and knows
   nothing about planned events; treat it as a reference line.
 - **Disaster overlay** = national count of states with new weather-type FEMA declarations that
-  week. It is context, not attribution: a hurricane in Florida does not slow a Midwest railroad.
+  week, merged into contiguous bands. It is context, not attribution: a hurricane in Florida does
+  not slow a Midwest railroad.
 - **Railroads shown**: BNSF, UP, CSXT, NS, CN, the ones with continuous reporting since 2017.
   CP and KCS stopped reporting separately in 2025 when CPKC replaced them, so they are excluded.
 
@@ -100,3 +213,19 @@ hist |> filter(anomaly, period_start >= Sys.Date() - 365) |>
 {{< include _backtest.qmd >}}
 
 :::
+
+```{=html}
+<script>
+// Activate the Backtest tab when linked directly via #backtest (e.g., from the home page).
+(function () {
+  function openBacktest() {
+    if (window.location.hash !== "#backtest") return;
+    const btn = Array.from(document.querySelectorAll('.nav-tabs button[data-bs-toggle="tab"]'))
+      .find(b => b.textContent.trim().toLowerCase() === "backtest");
+    if (btn) { btn.click(); btn.scrollIntoView({behavior: "smooth", block: "start"}); }
+  }
+  window.addEventListener("DOMContentLoaded", openBacktest);
+  window.addEventListener("hashchange", openBacktest);
+})();
+</script>
+```

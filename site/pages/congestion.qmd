@@ -2,9 +2,6 @@
 title: "Congestion"
 ---
 
-Which yards clogged, how long did they take to recover, and did anything move first? This page
-looks at weekly terminal dwell reported to the STB by five Class I railroads.
-
 ```{r}
 #| label: setup
 library(railmetry); library(dplyr); library(tidyr); library(ggplot2)
@@ -17,68 +14,283 @@ stb <- read_stb(con) |>
     "average_count_loaded_cars_not_moved_48hrs", "average_train_speed")) |>
   select(railroad_mark, measure, sub_measure, period_start, value) |> collect()
 DBI::dbDisconnect(con)
+
+clean_term <- function(x) {
+  x <- sub(" \\((BNSF|CN|CSX|UP)\\)$", "", x)
+  gsub(",([A-Z])", ", \\1", x)
+}
+
 terminals <- stb |> filter(measure == "average_terminal_dwell_time", sub_measure != "System")
 groups <- terminals |> group_by(railroad_mark, sub_measure) |> group_split()
+
 episodes <- bind_rows(lapply(groups, function(g) {
   e <- rk_episodes(g)
   if (nrow(e)) cbind(railroad_mark = g$railroad_mark[1], terminal = g$sub_measure[1], e)
 }))
+
+# Weekly dwell relative to each terminal's trailing 52-week median (for heatmap & terminal-years)
+weekly_dwell <- bind_rows(lapply(groups, function(g) {
+  df <- g |> filter(!is.na(value)) |> arrange(period_start) |> distinct(period_start, .keep_all = TRUE)
+  base <- railmetry:::trailing_median(df)
+  tibble(
+    railroad_mark = g$railroad_mark[1],
+    terminal = g$sub_measure[1],
+    period_start = df$period_start,
+    value = df$value,
+    baseline = base,
+    pct_over = df$value / base - 1
+  )
+})) |> filter(!is.na(pct_over))
+
+# Terminal-years observed per railroad (post ~40-week baseline warm-up)
+rr_exposure <- weekly_dwell |>
+  group_by(railroad_mark) |>
+  summarise(
+    Terminals = n_distinct(terminal),
+    terminal_years = n() / 52,
+    .groups = "drop"
+  )
+
+rr_summary <- episodes |>
+  group_by(railroad_mark) |>
+  summarise(
+    Episodes = n(),
+    Recovered = sum(outcome == "recovered"),
+    med_wks = median(weeks[outcome == "recovered"]),
+    new_normal = sum(outcome == "new normal"),
+    ongoing = sum(outcome == "ongoing"),
+    .groups = "drop"
+  ) |>
+  left_join(rr_exposure, by = "railroad_mark") |>
+  mutate(
+    ep_per_ty = Episodes / terminal_years,
+    railroad_mark = factor(railroad_mark, levels = rrs)
+  ) |>
+  arrange(railroad_mark)
+
+# Same-week coincidence clustering vs. exact Poisson null (avoids single-linkage chaining)
+all_wks <- sort(unique(weekly_dwell$period_start))
+first_elig_wk <- min(all_wks)
+n_warmup_ep <- sum(episodes$onset == first_elig_wk)
+
+wk_onsets <- tibble(wk = all_wks) |>
+  left_join(episodes |> count(wk = onset, name = "n_on"), by = "wk") |>
+  mutate(n_on = replace_na(n_on, 0L))
+
+# Exclude the initial warm-up boundary week (2017-12-23) for the clean coincidence test
+wk_clean <- wk_onsets |> filter(wk > first_elig_wk)
+n_ep_clean <- sum(wk_clean$n_on)
+lam_clean <- n_ep_clean / nrow(wk_clean)
+vmr_clean <- stats::var(wk_clean$n_on) / mean(wk_clean$n_on)
+obs_3plus_wks <- sum(wk_clean$n_on >= 3)
+obs_3plus_ep  <- sum(wk_clean$n_on[wk_clean$n_on >= 3])
+obs_3plus_pct <- round(100 * obs_3plus_ep / n_ep_clean)
+# Exact size-biased Poisson null: share of episodes in weeks with K >= 3 under independent arrivals
+null_3plus_pct <- round(100 * (1 - exp(-lam_clean) * (1 + lam_clean)))
+
+# Weekly simultaneous active congestion (Feb 2021 winter storms & 2022 STB-hearing window)
+ep_spans <- episodes |> mutate(end_dt = onset + 7 * weeks)
+active_wks <- tibble(wk = all_wks) |>
+  rowwise() |>
+  mutate(
+    n_active = sum(ep_spans$onset <= wk & ep_spans$end_dt > wk),
+    n_rr = n_distinct(ep_spans$railroad_mark[ep_spans$onset <= wk & ep_spans$end_dt > wk])
+  ) |>
+  ungroup()
+
+disrupt_start <- as.Date("2022-01-01")
+disrupt_end   <- as.Date("2022-10-01")
+act_2022  <- active_wks |> filter(wk >= disrupt_start, wk <= disrupt_end)
+act_2122  <- active_wks |> filter(wk >= as.Date("2021-01-01"), wk <= as.Date("2022-12-31"))
+act_other <- active_wks |> filter(wk < as.Date("2021-01-01") | wk > as.Date("2022-12-31"))
+med_active_2022  <- round(median(act_2022$n_active))
+max_active_2022  <- max(act_2022$n_active)
+max_active_2122  <- max(act_2122$n_active)
+med_active_other <- round(median(act_other$n_active))
+
+rec_lo  <- min(rr_summary$med_wks)
+rec_hi  <- max(rr_summary$med_wks)
+rec_med <- median(episodes$weeks[episodes$outcome == "recovered"])
+first_yr <- format(min(terminals$period_start), "%Y")
+n_terms  <- length(groups)
 ```
 
-An **episode** is dwell at least 20% above that terminal's normal level (the median of the previous
-year) for two weeks running. It ends after two weeks back within 5% of that starting level. If that has not happened within a year,
-the higher dwell is counted as the terminal's **new normal** and not as a jam still clearing.
-There were **`r nrow(episodes)`** episodes across `r length(groups)` terminals since
-`r format(min(terminals$period_start), "%Y")` (the first year only sets the baseline).
+Since `r first_yr`, rail yards at **`r n_terms`** major terminals across five Class I railroads
+clogged **`r nrow(episodes)`** times, with terminal dwell staying at least 20% above normal for
+two weeks or more. Most recovered in **`r sprintf("%g–%g", rec_lo, rec_hi)` weeks** across
+railroads (overall median `r rec_med` weeks). Many episodes began simultaneously—more than twice as
+often as independent random arrivals would produce—pointing to network-wide disruptions rather than
+isolated yard problems. Railroad-wide operating indicators gave only a weak early warning.
+
+An **episode** starts when a terminal's weekly dwell stays at least 20% above its normal level
+(the median of the previous 52 weeks, once at least 40 prior weeks are available to warm up each
+yard's baseline) for two reported weeks in a row. It ends after two consecutive weeks back within
+5% of that starting level. If dwell has not returned within a year, the episode closes and the
+higher level is counted as the terminal's **new normal**—a rule that prevents a permanent operating
+shift (such as a yard redesign or network rerouting) from being counted indefinitely as an
+unrecovered jam.
 
 ## When and where terminals clogged
 
+Terminal jams cluster sharply in the same calendar weeks rather than arriving independently.
+Excluding the initial warm-up boundary week (`r format(first_elig_wk, "%b %d, %Y")`, when
+`r n_warmup_ep` yards first entered the baseline simultaneously during winter holiday dwell),
+**`r obs_3plus_pct`%** of all remaining episodes (`r obs_3plus_ep` of `r n_ep_clean`, across
+`r obs_3plus_wks` multi-yard weeks) began in weeks where **three or more yards clogged in the exact
+same week**—more than double the **`r null_3plus_pct`%** expected if yard episodes occurred
+independently at random (same-week onset variance-to-mean ratio `r sprintf("%.2f", vmr_clean)` vs.
+`1.0` under a Poisson null).
+
+Simultaneous congestion peaked at **`r max_active_2122` active terminals** across all five
+railroads during the February–March 2021 winter storms, and remained persistently high through the
+**2022 industry-wide service disruptions** that drew Surface Transportation Board hearings
+(January–October 2022, bracketed below: a median of **`r med_active_2022` terminals** congested
+each week, peaking at **`r max_active_2022`**, compared with a median of **`r med_active_other`**
+in non-2021–2022 years).
+
 ```{r}
+#| label: fig-congestion-heatmap
+#| fig-width: 10
 #| fig-height: 11
-#| fig-cap: "Each bar is one congestion episode; darker bars peaked further above normal."
-bars <- episodes |>
-  mutate(end = onset + 7 * weeks, over = peak / baseline - 1)
-ggplot(bars) +
-  geom_segment(aes(onset, terminal, xend = end, yend = terminal, colour = over), linewidth = 3) +
-  scale_colour_gradient(low = "#f4a582", high = "#67001f", labels = scales::percent, name = "Peak above normal") +
+#| column: page
+#| fig-cap: !expr 'sprintf("Weekly terminal dwell relative to each yard\x27s trailing 52-week median across %d major Class I terminals. Warm amber-to-crimson vertical bands show multi-terminal congestion waves, including the 2022 industry-wide service disruptions (Jan–Oct 2022). Blank cells reflect yards added or retired from a railroad\x27s top-10 STB reporting list.", n_terms)'
+#| fig-alt: !expr 'sprintf("Weekly heatmap of terminal dwell excess above trailing 52-week median for %d terminals faceted across BNSF, UP, CSXT, NS, and CN from late 2017 through 2026. Vertical orange-and-red bands cut across multiple railroads simultaneously during winter storms and the 2022 service disruptions.", n_terms)'
+
+hm <- weekly_dwell |>
+  mutate(
+    railroad_mark = factor(railroad_mark, levels = rrs),
+    term_label = clean_term(terminal),
+    over_cap = pmin(pmax(pct_over, 0), 0.60)
+  ) |>
+  mutate(term_label = factor(term_label, levels = rev(sort(unique(term_label)))))
+
+top_rr <- factor(rrs[1], levels = rrs)
+top_y  <- n_distinct(hm$term_label[hm$railroad_mark == top_rr])
+
+annot_df <- tibble(
+  railroad_mark = top_rr,
+  x = disrupt_start + (disrupt_end - disrupt_start) / 2,
+  y = top_y + 0.95,
+  label = "2022 industry-wide\nservice disruptions"
+)
+bracket_df <- tibble(
+  railroad_mark = top_rr,
+  x = disrupt_start,
+  xend = disrupt_end,
+  y = top_y + 0.55
+)
+
+ggplot(hm, aes(period_start, term_label, fill = over_cap)) +
+  geom_tile(width = 7.5, height = 0.88) +
+  geom_vline(xintercept = c(disrupt_start, disrupt_end),
+             linetype = "dashed", colour = "#334155", linewidth = 0.4, alpha = 0.75) +
+  geom_segment(data = bracket_df, aes(x = x, xend = xend, y = y, yend = y),
+               inherit.aes = FALSE, colour = "#334155", linewidth = 0.5) +
+  geom_text(data = annot_df, aes(x = x, y = y, label = label),
+            inherit.aes = FALSE, size = 3.1, fontface = "bold", colour = "#1e293b",
+            vjust = 0, lineheight = 0.95) +
+  scale_fill_gradientn(
+    colours = c("#f1f5f9", "#fef3c7", "#f59e0b", "#dc2626", "#7f1d1d"),
+    values  = scales::rescale(c(0, 0.12, 0.25, 0.42, 0.60)),
+    limits  = c(0, 0.60),
+    oob     = scales::squish,
+    breaks  = c(0, 0.20, 0.40, 0.60),
+    labels  = c("Normal (≤0%)", "+20%", "+40%", "+60%+"),
+    name    = "Dwell above trailing 52-week median",
+    guide   = guide_colorbar(
+      title.position = "top",
+      title.hjust = 0.5,
+      barwidth = unit(7.5, "cm"),
+      barheight = unit(0.35, "cm")
+    )
+  ) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y", expand = expansion(mult = c(0.005, 0.01))) +
+  scale_y_discrete(expand = expansion(add = c(0.6, 0.7))) +
   facet_grid(railroad_mark ~ ., scales = "free_y", space = "free_y") +
-  labs(x = NULL, y = NULL) + theme_minimal(base_size = 10) + theme(legend.position = "top")
+  coord_cartesian(clip = "off") +
+  labs(
+    x = NULL,
+    y = NULL,
+    caption = "Source: STB EP 724 weekly terminal dwell. Values at or below a yard's trailing 52-week median are shown in light gray."
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "top",
+    legend.title = element_text(size = 10, face = "bold", colour = "#1e293b", margin = margin(b = 4)),
+    legend.margin = margin(b = 22),
+    strip.text.y = element_text(face = "bold", angle = 0, hjust = 0, size = 10, colour = "#1e293b"),
+    axis.text.y = element_text(size = 7.6, colour = "#334155"),
+    axis.text.x = element_text(size = 9.5, colour = "#334155"),
+    panel.grid = element_blank(),
+    panel.spacing.y = unit(0.45, "lines"),
+    plot.margin = margin(t = 8, r = 10, b = 6, l = 4),
+    plot.caption = element_text(size = 9, colour = "#475569", margin = margin(t = 8))
+  )
 ```
 
 ## How long recovery took
 
+Railroads report their ten largest terminals to the STB and occasionally swap yards in or out, so
+CSXT, NS, and UP appear with more distinct terminals over the full period even though all five
+railroads contribute roughly 87–90 observed calendar terminal-years after the initial 40-week
+baseline warm-up. Dividing episodes by observed terminal-years puts every railroad on an equal
+footing.
+
 ```{r}
-episodes |> group_by(Railroad = railroad_mark) |>
-  summarise(Episodes = n(), Recovered = sum(outcome == "recovered"),
-            `Typical weeks to recover` = median(weeks[outcome == "recovered"]),
-            `Became the new normal` = sum(outcome == "new normal"),
-            `Still open` = sum(outcome == "ongoing"), .groups = "drop") |>
-  knitr::kable()
+#| label: tbl-recovery-by-rr
+#| tbl-cap: "Congestion episode counts, normalized rates per calendar terminal-year, and recovery times by railroad."
+rr_summary |>
+  transmute(
+    Railroad = as.character(railroad_mark),
+    Terminals = Terminals,
+    Episodes = Episodes,
+    `Episodes / terminal-year` = sprintf("%.2f", ep_per_ty),
+    Recovered = Recovered,
+    `Typical weeks to recover` = med_wks,
+    `Became the new normal` = new_normal,
+    `Still open` = ongoing
+  ) |>
+  knitr::kable(align = c("l", "r", "r", "r", "r", "r", "r", "r"))
 ```
 
 ### Longest episodes that did recover
 
 ```{r}
+#| label: tbl-longest-episodes
+#| tbl-cap: "Twelve longest recovered terminal congestion episodes (neutral operating history from STB EP 724)."
 episodes |> filter(outcome == "recovered") |> arrange(desc(weeks), desc(peak / baseline)) |> head(12) |>
-  transmute(Railroad = railroad_mark, Terminal = terminal, Started = onset, Recovered = recovered,
+  transmute(Railroad = railroad_mark, Terminal = clean_term(terminal), Started = onset, Recovered = recovered,
             Weeks = weeks, `Normal (hours)` = round(baseline, 1), `Peak (hours)` = round(peak, 1)) |>
-  knitr::kable()
+  knitr::kable(align = c("l", "l", "l", "l", "r", "r", "r"))
 ```
 
 ## What moved first?
 
-For each episode: was a railroad-wide indicator already unusual in the **4 weeks before** it
-started? "Unusual" is 10% worse than its own previous-year median (5% for train speed). The
-**any week** column asks the same of every week, so a warning sign has to beat it.
+For each episode with valid prior indicator history (excluding the `r n_warmup_ep` initial warm-up
+onsets on `r format(first_elig_wk, "%b %d, %Y")`), was a railroad-wide indicator already unusual in
+the **4 weeks before** it started? To avoid flagging routine noise, "unusual" here means strictly
+worse than that indicator's own trailing 52-week **90th percentile** (the **10th percentile** for
+falling system train speed)—a threshold reached in roughly 11–19% of individual weeks, or about
+23–32% of rolling 4-week windows.
+
+- **Lift** compares how often an indicator was unusual before an episode against ordinary weeks
+  (before / ordinary; 1.0× means no better than chance).
+- **Precision** asks the forward-looking question an operator cares about: when the indicator fires
+  in a week with a full 4-week follow-up horizon (right-censored at the end of the series), how
+  often does at least one congestion episode actually start on that railroad within the next 4 weeks?
 
 ```{r}
+#| label: tbl-precursors
+#| tbl-cap: "Railroad-wide precursor test using a strict trailing 52-week 90th-percentile threshold (10th percentile for falling speed), with right-censored 4-week forward precision."
 ind <- list(
+  "Loaded cars not moved 48h"     = list(m = "average_count_loaded_cars_not_moved_48hrs", s = NULL),
   "Trains held (all reasons)"     = list(m = "average_trains_holding_total", s = "Total"),
   "Trains held for crew"          = list(m = "average_trains_holding_crew", s = "Total"),
   "Trains held for locomotive"    = list(m = "average_trains_holding_locomotive", s = "Total"),
-  "Loaded cars not moved 48h"     = list(m = "average_count_loaded_cars_not_moved_48hrs", s = NULL),
   "Cars on line"                  = list(m = "average_cars_on_line", s = "Total"),
-  "System train speed (falling)"  = list(m = "average_train_speed", s = "System", dir = "down", t = 0.05))
+  "System train speed (falling)"  = list(m = "average_train_speed", s = "System", dir = "down")
+)
+
 series_for <- function(rr, i) {
   d <- stb |> filter(railroad_mark == rr, measure == i$m)
   if (!is.null(i$s)) d <- filter(d, sub_measure == i$s)
@@ -91,32 +303,84 @@ series_for <- function(rr, i) {
     summarise(value = sum(value), k = n(), .groups = "drop") |>
     filter(k == length(steady)) |> select(period_start, value)
 }
-pre <- bind_rows(lapply(names(ind), function(name) {
+
+# Last week an episode can actually start (rk_episodes requires 2 consecutive weeks)
+last_onset_possible <- max(weekly_dwell$period_start) - 7
+
+# Per-railroad right-censored forward base rate (ordinary weeks followed by >=1 onset within 4 wks)
+rr_fwd_base <- setNames(vapply(rrs, function(rr) {
+  wks <- sort(unique(weekly_dwell$period_start[weekly_dwell$railroad_mark == rr]))
+  wks <- wks[wks <= last_onset_possible - 7 * 4]
+  od  <- as.numeric(sort(episodes$onset[episodes$railroad_mark == rr]))
+  mean(vapply(as.numeric(wks), function(day) any(od > day + 3 & od <= day + 7 * 4 + 3), logical(1)))
+}, numeric(1)), rrs)
+
+pre_runs <- lapply(names(ind), function(name) {
   i <- ind[[name]]
-  bind_rows(lapply(rrs, function(rr) {
+  rr_runs <- lapply(rrs, function(rr) {
     onsets <- sort(episodes$onset[episodes$railroad_mark == rr])
     if (!length(onsets)) return(NULL)
-    p <- rk_precursor(series_for(rr, i), onsets, threshold = if (is.null(i$t)) 0.10 else i$t,
-                      direction = if (is.null(i$dir)) "up" else i$dir)
-    cbind(indicator = name, railroad_mark = rr, p$onsets, base = p$base_rate)
-  }))
-}))
-summ <- pre |> filter(!is.na(elevated)) |> group_by(indicator) |>
-  summarise(before = mean(elevated), any = mean(base), n = n(), .groups = "drop") |>
-  mutate(gap = before - any) |> arrange(desc(gap))
-summ |> transmute(Indicator = indicator, `Unusual before an episode` = paste0(round(100 * before), "%"),
-                  `Unusual before any week` = paste0(round(100 * any), "%"),
-                  `Difference (points)` = sprintf("%+.0f", 100 * gap), `Episodes` = n) |> knitr::kable()
+    p <- rk_precursor(
+      series_for(rr, i), onsets,
+      direction = if (is.null(i$dir)) "up" else i$dir,
+      quantile = 0.90,
+      end_date = last_onset_possible
+    )
+    list(
+      onsets = cbind(indicator = name, railroad_mark = rr, p$onsets, base = p$base_rate),
+      prec   = tibble(indicator = name, railroad_mark = rr,
+                      n_fired = p$n_fired, n_hits = p$n_hits, rr_fwd = rr_fwd_base[rr])
+    )
+  })
+  list(
+    onsets = bind_rows(lapply(rr_runs, `[[`, "onsets")),
+    prec   = bind_rows(lapply(rr_runs, `[[`, "prec"))
+  )
+})
+
+pre_onsets <- bind_rows(lapply(pre_runs, `[[`, "onsets"))
+pre_prec   <- bind_rows(lapply(pre_runs, `[[`, "prec")) |>
+  group_by(indicator) |>
+  summarise(
+    n_fired = sum(n_fired),
+    n_hits = sum(n_hits),
+    precision = n_hits / n_fired,
+    fwd_base_wt = sum(n_fired * rr_fwd) / sum(n_fired),
+    .groups = "drop"
+  )
+
+summ <- pre_onsets |>
+  filter(!is.na(elevated)) |>
+  group_by(indicator) |>
+  summarise(before = mean(elevated), ordinary = mean(base), n = n(), .groups = "drop") |>
+  left_join(pre_prec, by = "indicator") |>
+  mutate(lift = before / ordinary) |>
+  arrange(desc(lift))
+
+summ |>
+  transmute(
+    Indicator = indicator,
+    `Unusual before episode` = paste0(round(100 * before), "%"),
+    `Unusual in ordinary weeks` = paste0(round(100 * ordinary), "%"),
+    Lift = sprintf("%.1f×", lift),
+    `Precision (episode within 4 wks)` = paste0(round(100 * precision), "%")
+  ) |>
+  knitr::kable(align = c("l", "r", "r", "r", "r"))
 ```
 
 ```{r}
 #| results: asis
 top <- summ[1, ]
-cat("**Reading it.** The largest gap is for *", tolower(top$indicator), "*: unusual before ",
-    round(100 * top$before), "% of episodes against ", round(100 * top$any), "% of ordinary weeks. ",
-    if (top$gap < 0.10) "That is too small to act on: none of these railroad-wide figures warns of a single yard clogging."
-    else if (top$gap < 0.25) "That is a real but weak signal. It is unusual in ordinary weeks so often that an alert built on it would mostly be false alarms."
-    else "That is a substantial difference, worth testing as an alert.", sep = "")
+false_pct <- round(100 * (1 - top$precision))
+cat("**Reading it.** Across the ", top$n, " episodes with valid prior indicator weeks, the strongest signal is *",
+    tolower(top$indicator), "*: unusual before ", round(100 * top$before), "% of episodes versus ",
+    round(100 * top$ordinary), "% of ordinary weeks (", sprintf("%.1f×", top$lift),
+    " lift). Looking forward across right-censored weeks, ", round(100 * top$precision),
+    "% of weeks when it fired were followed by an episode starting somewhere on that railroad within 4 weeks—above the ",
+    round(100 * top$fwd_base_wt), "% fired-week-weighted ordinary chance, yet roughly ", false_pct,
+    "% of alerts still do not precede a new episode. None of the other railroad-wide indicators beats ",
+    sprintf("%.1f×", summ$lift[2]),
+    " lift, so system-level stress provides only a weak early warning of yard congestion.", sep = "")
 ```
 
 ## Limits
@@ -126,4 +390,12 @@ cat("**Reading it.** The largest gap is for *", tolower(top$indicator), "*: unus
   not which action produced it.
 - Several yards often clog together, so episodes are not independent and the percentages are less
   certain than their counts suggest.
+- Baseline warm-up requires 40 prior weeks (~9 months), which creates a one-time `r n_warmup_ep`-yard
+  onset spike on `r format(first_elig_wk, "%b %d, %Y")`; those boundary onsets are excluded from the
+  same-week coincidence test and the precursor test above.
 - Indicators were compared after the fact; the strongest one needs to hold up on future episodes.
+
+For the weekly system view of train speed, terminal dwell, and 8-week baseline forecasts, see
+[Service trends](service-pulse.qmd). Finding stronger terminal-level precursors would require
+yard-specific crew availability, locomotive assignments, and car-inventory data that public STB
+reports do not include.

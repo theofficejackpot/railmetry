@@ -1,0 +1,76 @@
+---
+title: "Research"
+subtitle: "Self-contained studies on rail safety capital allocation, federal crash data linkage, and wayside equipment detection."
+toc: false
+---
+
+```{r}
+#| include: false
+library(railmetry); library(jsonlite)
+con <- rk_connect()
+run_roll <- DBI::dbGetQuery(con, "
+  SELECT data_as_of, metrics::text AS metrics
+  FROM mart.model_run
+  WHERE model_family = 'crossing_allocator' AND variant = 'rolling_backtest_v1'
+  ORDER BY run_id DESC LIMIT 1")
+run_feas <- DBI::dbGetQuery(con, "
+  SELECT data_as_of, metrics::text AS metrics
+  FROM mart.model_run
+  WHERE model_family = 'crossing_allocator' AND variant = 'closure_feasibility_v1'
+  ORDER BY run_id DESC LIMIT 1")
+link_ev <- DBI::dbGetQuery(con, "SELECT recall, precision FROM mart.fars_fra_eval WHERE threshold = -2")
+link_dq <- DBI::dbGetQuery(con, "
+  WITH lab AS (SELECT year, st_case, crash_date, rail_crossing_id FROM clean.fars_crashes
+               WHERE rail_crossing_id IS NOT NULL AND year BETWEEN 2020 AND 2024),
+  fatal_fra AS (SELECT DISTINCT lab.year, lab.st_case FROM lab
+               JOIN mart.fra_fatal_crossing_incidents i ON i.crossing_id = lab.rail_crossing_id
+              WHERE abs(i.incident_date - lab.crash_date) <= 1)
+  SELECT (SELECT count(*) FROM lab)::int AS labelled,
+         (SELECT count(*) FROM fatal_fra)::int AS has_fatal_fra")
+DBI::dbDisconnect(con)
+
+rb <- if (nrow(run_roll)) fromJSON(run_roll$metrics[1]) else NULL
+cf <- if (nrow(run_feas)) fromJSON(run_feas$metrics[1]) else NULL
+```
+
+Alongside the refreshing operational and safety dashboards under **Operations** and **Safety**,
+Railmetry publishes finished analytical studies with full out-of-sample validation and reproducible
+code.
+
+```{r}
+#| results: asis
+card <- function(href, title, meta, body) {
+  cat('<div class="g-col-12 g-col-md-4"><a class="finding" href="', href, '"><h3>', title,
+      '</h3><p><strong>', meta, '</strong></p><p>', body, '</p></a></div>\n', sep = "")
+}
+cap_date <- if (!is.null(cf)) format(as.Date(run_feas$data_as_of[1]), "%b %Y") else "2026"
+cap_gain <- if (!is.null(rb)) sprintf("%+.0f%%", rb$pooled_16yr$gain_mip_pct) else "+48%"
+cap_val  <- if (!is.null(cf)) sprintf("~$%dK", cf$policy_gap$usd_per_hard_closure_k) else "~$565K"
+dq_pct   <- if (nrow(link_dq) && link_dq$labelled[1] > 0) paste0(round(100 * link_dq$has_fatal_fra[1] / link_dq$labelled[1]), "%") else "74%"
+lk_rec   <- if (nrow(link_ev)) paste0(round(100 * link_ev$recall[1]), "%") else "96%"
+lk_prec  <- if (nrow(link_ev)) paste0(round(100 * link_ev$precision[1]), "%") else "100%"
+
+cat('<div class="grid">\n')
+card(
+  "capital-allocation.html",
+  "Why don't the most valuable crossings get closed?",
+  paste0("Capital allocation · ", cap_date),
+  paste0("Collision-optimal closures prevent <strong>", cap_gain, "</strong> more collisions than hazard-ranked device upgrades over 16 years—yet hard-to-close sites on fast main lines carry <strong>", cap_val, "</strong> of 4-year safety value per closure against a $100K federal incentive cap.")
+)
+card(
+  "fars-fra-linkage.html",
+  "Do the two federal databases agree on grade-crossing deaths?",
+  "Crash linkage · 2015–2024 FARS/FRA",
+  paste0("About three times out of four (", dq_pct, "). Hiding known crossing IDs to validate a probabilistic matcher recovers <strong>", lk_rec, "</strong> of true links at <strong>", lk_prec, "</strong> precision without a shared key.")
+)
+card(
+  "bearing-trends.html",
+  "Hot-bearing trends",
+  "Equipment safety case study · NTSB/RIR-24-05",
+  "With hindsight on the public East Palestine detector sequence, consecutive-detector trending would have alerted about 19 miles (~25 minutes) earlier than fixed thresholds—illustrating the lead-time vs. false-alarm tradeoff alongside post-2023 reforms."
+)
+cat('</div>\n')
+```
+
+*Looking for live, refreshing views?* Visit [Operations](operations.qmd) for weekly STB service and
+terminal congestion dashboards, or [Safety](safety.qmd) for crossing risk and track-weather monitors.

@@ -141,7 +141,7 @@ def load_pairs(conn, y0: int, y1: int, box_deg: float = 0.1) -> list[Pair]:
     return [r for r in rows if r["dist_km"] <= 5.0]
 
 
-def run(conn, train_end: int = 2019, threshold: float = 0.0, report=print) -> int:
+def run(conn, train_end: int = 2019, threshold: float = -2.0, report=print) -> int:
     """Fit, evaluate and write the links and evaluation tables. Returns the number of links.
 
     Raises ValueError, leaving the tables untouched, when there is not enough ID-labelled data

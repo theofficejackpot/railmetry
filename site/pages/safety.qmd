@@ -3,8 +3,8 @@ title: "Safety"
 toc: false
 ---
 
-Where have incidents concentrated, and what goes with them? Scores here rank places for a closer
-look. They are not safety findings.
+Live, refreshing views of where grade-crossing and track incidents concentrate, and what goes with
+them. Scores rank places for a closer look; they are not safety findings.
 
 ```{r}
 #| include: false
@@ -15,62 +15,42 @@ t <- DBI::dbGetQuery(con, "
   SELECT (floor(temperature_f / 10) * 10)::int AS temp, avg((primary_cause_code LIKE 'T1%')::int)::float8 AS shape,
          avg((primary_cause_code LIKE 'T2%')::int)::float8 AS rail
     FROM clean.fra_accidents WHERE year >= 2012 AND temperature_f >= 0 AND temperature_f < 110 GROUP BY 1 ORDER BY 1")
-ev <- DBI::dbGetQuery(con, "SELECT threshold, precision, recall FROM mart.fars_fra_eval ORDER BY threshold")
 DBI::dbDisconnect(con)
 ```
 
 ::: {.grid}
 
-::: {.g-col-12 .g-col-md-4 .landing}
+::: {.g-col-12 .g-col-md-6 .landing}
 ### [Crossing risk](crossing-risk.qmd)
-Which road crossings have higher modeled risk, tested on years the models never saw.
+Which public road crossings see the most collisions, tested strictly on years the models never saw—with anonymized profiles and regional density.
 
 ```{r}
-#| fig-height: 2.4
-#| fig-alt: "Map of crossings with repeated incidents."
+#| fig-height: 2.6
+#| fig-alt: "Map of regions with repeated crossing incidents."
 ggplot() + geom_polygon(data = map_data("state"), aes(long, lat, group = group), fill = "grey92", colour = "white") +
   geom_point(data = x, aes(longitude, latitude), size = .3, colour = "#6a3d9a", alpha = .6) +
   coord_quickmap() + theme_void()
 ```
 :::
 
-::: {.g-col-12 .g-col-md-4 .landing}
+::: {.g-col-12 .g-col-md-6 .landing}
 ### [Track & weather](track-sections.qmd)
-How track faults shift with temperature, and which rail lines see the most.
+Early findings on how track-geometry and rail-failure accident shares shift with extreme heat and cold—and why missing normal-day weather exposure keeps these as shares, not yet rates.
 
 ```{r}
-#| fig-height: 2.4
+#| fig-height: 2.6
 #| fig-alt: "Share of accidents from track-shape faults rises in heat; rail faults rise in cold."
 ggplot(t, aes(temp)) + geom_line(aes(y = shape), colour = "#b2182b", linewidth = 1) +
   geom_line(aes(y = rail), colour = "#2166ac", linewidth = 1) + theme_void()
 ```
 :::
 
-::: {.g-col-12 .g-col-md-4 .landing}
-### [Crash linkage](fars-fra-linkage.qmd)
-Matching fatal crossing crashes across two federal databases that share no ID.
-
-```{r}
-#| fig-height: 2.4
-#| fig-alt: "Share of proposed links that are right, and share of known links found."
-if (nrow(ev)) {
-  e0 <- ev[ev$threshold == 0, ]
-  b <- data.frame(what = c("Links found that are right", "Known links found"), v = c(e0$precision, e0$recall))
-  ggplot(b, aes(v, what)) + geom_col(fill = "#1b7837", width = .5) +
-    geom_text(aes(x = 0.03, label = paste0(what, ": ", round(100 * v), "%")), hjust = 0, colour = "white", size = 3.6) +
-    scale_x_continuous(limits = c(0, 1)) + theme_void()
-}
-```
 :::
 
-::: {.g-col-12 .g-col-md-6 .landing}
-### [Capital allocation](capital-allocation.qmd)
-Why don't the most valuable grade crossings get closed? Optimal closures prevent +48% more collisions than hazard-ranked device upgrades over 16 years—yet local agreement, not identifying risky sites, is the bottleneck.
-:::
+## Related research studies
 
-::: {.g-col-12 .g-col-md-6 .landing}
-### [Hot-bearing trends](bearing-trends.qmd)
-Case study on public NTSB detector readings (`RIR-24-05`) comparing fixed thresholds vs. consecutive-detector trending, false-alarm tradeoffs, and post-2023 industry changes.
-:::
+Finished, self-contained studies live in the [Research](research.qmd) section:
 
-:::
+- **[Capital allocation](capital-allocation.qmd):** Why don't the most valuable grade crossings get closed? (+48% more collisions prevented over 16 years; `~$565K` per hard closure vs. the `$100K` federal cap.)
+- **[Crash linkage](fars-fra-linkage.qmd):** Do the two federal databases (FARS and FRA Form 57) agree on grade-crossing deaths? (~74% agreement; 96% recall at 100% precision without a shared ID.)
+- **Related equipment safety case study — [Hot-bearing trends](bearing-trends.qmd):** Comparing single-detector temperature thresholds against multi-detector trending on the public NTSB East Palestine sequence (`NTSB/RIR-24-05`).

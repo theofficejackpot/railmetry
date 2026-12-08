@@ -14,9 +14,9 @@
   const group = L.layerGroup().addTo(map);
   const termGroup = L.layerGroup().addTo(map);
   const crossGroup = L.layerGroup().addTo(map);
-  CROSS.forEach((x, i) => L.circleMarker([x.lat, x.lon], {radius: 3, color: "#6a3d9a", weight: 1, fillOpacity: 0.7})
-    .bindPopup(`<b>Crossing ${x.id}</b> (${x.st})<br>Higher modeled risk: rank ${i + 1}<br>` +
-               `About ${x.e} expected incidents a year; ${x.t === null ? "?" : x.t} trains a day`)
+  CROSS.forEach(x => L.circleMarker([x.lat, x.lon], {radius: Math.max(4, Math.min(16, 2.2 * Math.sqrt(x.n))), color: "#6a3d9a", weight: 1, fillOpacity: 0.45})
+    .bindPopup(`<b>Modeled top-1% crossing density</b><br>${x.n} ${x.n === 1 ? "crossing" : "crossings"} in this 1.5° region<br>` +
+               `Aggregate regional count only; no individual crossings named.`)
     .addTo(crossGroup));
   const $ = id => document.getElementById(id);
   // Miles from a terminal to the nearest drawn point of a subdivision (flat-earth, adequate at 50 miles).
