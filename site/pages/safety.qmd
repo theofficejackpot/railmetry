@@ -65,7 +65,7 @@ if (nrow(ev)) {
 
 ::: {.g-col-12 .g-col-md-6 .landing}
 ### [Capital allocation](capital-allocation.qmd)
-Budget-constrained Multiple-Choice Knapsack MIP pairing HSM Empirical Bayes crossing risk with FHWA CMFs, diverted-traffic closure accounting, and 16-year rolling backtests compared against hazard-ranked device upgrades.
+Why don't the most valuable grade crossings get closed? Optimal closures prevent +48% more collisions than hazard-ranked device upgrades over 16 years—yet local agreement, not identifying risky sites, is the bottleneck.
 :::
 
 ::: {.g-col-12 .g-col-md-6 .landing}

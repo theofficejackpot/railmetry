@@ -190,7 +190,11 @@ def main(argv=None) -> None:
             for sb in v["by_speed_band"]:
                 print(f"  Speed {sb['speed_band']:9s} (n={sb['n_incidents']:4d}): ${sb['cost_per_collision_m']:.2f}M [${sb['cost_ci_lo_m']:.2f}M, ${sb['cost_ci_hi_m']:.2f}M] (killed={sb['mean_killed']:.4f}, inj={sb['mean_injured']:.4f})")
             print(f"  Unconstrained vs. Propensity-Weighted gap: {g['gap_uncon_vs_prop_weighted']:.1f} collisions = ${g['gap_uncon_vs_prop_weighted_usd_m']:.1f}M uniform | ${g['gap_uncon_vs_prop_weighted_speed_usd_m']:.1f}M (joint 95% CI [${g['gap_uncon_vs_prop_weighted_joint_ci_lo_m']:.1f}M, ${g['gap_uncon_vs_prop_weighted_joint_ci_hi_m']:.1f}M]) speed-adjusted (~${g['usd_per_hard_closure_k']:,}K [${g['usd_per_hard_closure_ci_lo_k']:,}K, ${g['usd_per_hard_closure_ci_hi_k']:,}K] per hard closure)")
+            print(f"  Expected fatalities gap (4-yr):            {g['gap_uncon_vs_prop_weighted_lives_uniform']:.1f} uniform | {g['gap_uncon_vs_prop_weighted_lives_speed']:.1f} speed-adjusted (joint 95% CI [{g['gap_uncon_vs_prop_weighted_lives_ci_lo']:.1f}, {g['gap_uncon_vs_prop_weighted_lives_ci_hi']:.1f}]) | vs. easiest-25%: {g['gap_uncon_vs_easiest25_lives_speed']:.1f} [{g['gap_uncon_vs_easiest25_lives_ci_lo']:.1f}, {g['gap_uncon_vs_easiest25_lives_ci_hi']:.1f}]")
             print(f"  Unconstrained vs. Easiest-25% gap:         {g['gap_uncon_vs_easiest25']:.1f} collisions = ${g['gap_uncon_vs_easiest25_usd_m']:.1f}M uniform | ${g['gap_uncon_vs_easiest25_speed_usd_m']:.1f}M (joint 95% CI [${g['gap_uncon_vs_easiest25_joint_ci_lo_m']:.1f}M, ${g['gap_uncon_vs_easiest25_joint_ci_hi_m']:.1f}M]) speed-adjusted")
+            print("\n=== Top States by Hard-to-Close Incentive Gap (Aggregate Only) ===")
+            for st in s["state_gap_summary"][:8]:
+                print(f"  {st['state']:16s} | hard_dropped={st['hard_closures_dropped']:2d} | hard_usd=${st['hard_closures_usd_m']:5.1f}M | net_gap_usd=${st['net_gap_usd_m']:+5.1f}M | lives={st['net_gap_lives']:+.2f}")
             sv = s["severity_objective_variant"]
             print(f"\n=== Severity-Weighted (Dollar / Lives-Saved) MIP Variant ($100M) ===")
             print(f"  Overlap with collision-count MIP: {sv['crossing_overlap_with_col_mip_pct']:.1f}% | Mean timetable speed: {sv['sev_mip_mean_speed_mph']:.1f} mph vs. {sv['col_mip_mean_speed_mph']:.1f} mph")

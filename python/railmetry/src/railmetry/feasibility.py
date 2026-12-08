@@ -252,7 +252,7 @@ def _load_snapshot_for_feasibility(conn: psycopg.Connection, as_of: str, end_dat
             a.aadt, a.trains_per_day, a.main_tracks, a.traffic_lanes,
             a.highway_paved, a.highway_near, a.wd_code, a.development_type,
             (COALESCE(b.is_open, TRUE) = FALSE) AS closed_later,
-            a.max_timetable_speed
+            a.max_timetable_speed, a.state
         FROM mart.crossing_snapshots a
         LEFT JOIN end_open b USING (crossing_id)
         WHERE a.as_of_date = %s::date
@@ -279,12 +279,14 @@ def _load_snapshot_for_feasibility(conn: psycopg.Connection, as_of: str, end_dat
     devs = [r[10] for r in rows]
     closed = np.array([1 if r[11] else 0 for r in rows], dtype=int)
     max_speed = np.array([np.nan if r[12] is None else float(r[12]) for r in rows])
+    states = [r[13] or "UNKNOWN" for r in rows]
 
     X, names = build_feasibility_matrix(
         aadt, trains, alt_mi, alt_is_gs, tracks, lanes, paved, near, wds, devs,
     )
     return {
         "crossing_ids": [r[0] for r in rows],
+        "state": states,
         "lat": lat, "lon": lon, "alt_mi": alt_mi, "alt_idx": alt_idx, "alt_is_gs": alt_is_gs,
         "aadt": aadt, "trains": trains, "max_speed": max_speed, "wd_codes": wds, "hwy_near": near,
         "X": X, "feature_names": names, "closed": closed,
@@ -430,6 +432,7 @@ def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b:
     rng = np.random.default_rng(seed + 777)
     by_speed: list[dict] = []
     band_boot_draws: dict[str, np.ndarray] = {}
+    band_killed_draws: dict[str, np.ndarray] = {}
     for sb in ("< 25 mph", "25-49 mph", "50+ mph"):
         ka = np.array(band_k[sb], dtype=float)
         ua = np.array(band_u[sb], dtype=float)
@@ -437,12 +440,16 @@ def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b:
         costs = ka * USDOT_VSL_2024_M + ua * USDOT_INJURY_CONSERVATIVE_M
         pt = float(np.mean(costs)) if n_b else 0.0
         draws = np.empty(boot_b, dtype=float)
+        k_draws = np.empty(boot_b, dtype=float)
         if n_b:
             idx_mat = rng.integers(0, n_b, size=(boot_b, n_b))
             draws = np.mean(costs[idx_mat], axis=1)
+            k_draws = np.mean(ka[idx_mat], axis=1)
         else:
             draws.fill(0.0)
+            k_draws.fill(0.0)
         band_boot_draws[sb] = draws
+        band_killed_draws[sb] = k_draws
         by_speed.append({
             "speed_band": sb,
             "n_incidents": int(n_b),
@@ -463,6 +470,7 @@ def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b:
         "by_period": by_p,
         "by_speed_band": by_speed,
         "_band_boot_draws": band_boot_draws,
+        "_band_killed_draws": band_killed_draws,
     }
 
 
@@ -603,18 +611,22 @@ def run_closure_feasibility(
     bt_haz = allocator.eval_portfolio(haz_ch, y_test, point_cmfs, 1.0)
     v_haz = allocator.portfolio_crossing_vector(n, haz_ch, y_test, point_cmfs)
 
-    # 3b. Pre-2022 Form 71 timetable-speed-band USDOT crash cost per crossing (with bootstrap band draws)
+    # 3b. Pre-2022 Form 71 timetable-speed-band USDOT crash cost & fatalities per crossing (with bootstrap draws)
     valuation = _form57_crash_valuation(conn, seed=seed)
     band_boot_draws = valuation.pop("_band_boot_draws")
+    band_killed_draws = valuation.pop("_band_killed_draws")
     speed_cost_map = {r["speed_band"]: r["cost_per_collision_m"] for r in valuation["by_speed_band"]}
+    speed_killed_map = {r["speed_band"]: r["mean_killed"] for r in valuation["by_speed_band"]}
     default_cost_m = valuation["cost_per_collision_m"]
+    default_killed = valuation["by_period"].get("2022-2025", next(iter(valuation["by_period"].values())))["mean_killed"]
     crossing_bands = [_speed_band(float(sp)) for sp in te["max_speed"]]
     crossing_cost_m = np.array([speed_cost_map.get(sb, default_cost_m) for sb in crossing_bands], dtype=float)
+    crossing_killed = np.array([speed_killed_map.get(sb, default_killed) for sb in crossing_bands], dtype=float)
     bt_haz_usd_speed_m = float(np.dot(v_haz, crossing_cost_m))
 
     # Joint 3-source uncertainty propagation (B = 500):
     # In each draw, simultaneously resample crossings (multinomial), draw paired Triangular CMFs,
-    # and draw bootstrapped Form 71 timetable-speed-band crash costs.
+    # and draw bootstrapped Form 71 timetable-speed-band crash costs & fatality rates.
     joint_b = len(next(iter(band_boot_draws.values())))
     j_rng = np.random.default_rng(seed + 9999)
     joint_cmf_draws = [
@@ -626,6 +638,7 @@ def run_closure_feasibility(
     ]
     band_idx_arr = np.array([{"< 25 mph": 0, "25-49 mph": 1, "50+ mph": 2}[b] for b in crossing_bands], dtype=int)
     band_cost_mat = np.column_stack([band_boot_draws["< 25 mph"], band_boot_draws["25-49 mph"], band_boot_draws["50+ mph"]])
+    band_killed_mat = np.column_stack([band_killed_draws["< 25 mph"], band_killed_draws["25-49 mph"], band_killed_draws["50+ mph"]])
 
     def _joint_usd_diff_ci(
         ch_a: dict[int, str],
@@ -636,21 +649,26 @@ def run_closure_feasibility(
         r_loc = np.random.default_rng(seed + 12000 + (zlib.crc32(tag.encode("utf-8")) % 100000))
         diffs_usd = np.empty(joint_b, dtype=float)
         pcts_usd = np.empty(joint_b, dtype=float)
+        diffs_lives = np.empty(joint_b, dtype=float)
         for bi in range(joint_b):
             cmf_d = joint_cmf_draws[bi]
             c_vec = band_cost_mat[bi, band_idx_arr]
-            va = allocator.portfolio_crossing_vector(n, ch_a, y_test, cmf_d, spill_map) * c_vec
-            vb = allocator.portfolio_crossing_vector(n, ch_b, y_test, cmf_d, spill_map) * c_vec
+            k_vec = band_killed_mat[bi, band_idx_arr]
+            va_raw = allocator.portfolio_crossing_vector(n, ch_a, y_test, cmf_d, spill_map)
+            vb_raw = allocator.portfolio_crossing_vector(n, ch_b, y_test, cmf_d, spill_map)
             wb = r_loc.multinomial(n, np.full(n, 1.0 / n))
-            sa = float(np.dot(wb, va))
-            sb_ = float(np.dot(wb, vb))
+            sa = float(np.dot(wb, va_raw * c_vec))
+            sb_ = float(np.dot(wb, vb_raw * c_vec))
             diffs_usd[bi] = sa - sb_
             pcts_usd[bi] = 100.0 * (sa / max(sb_, 1e-9) - 1.0)
+            diffs_lives[bi] = float(np.dot(wb, (va_raw - vb_raw) * k_vec))
         return {
             "diff_lo_m": round(float(np.percentile(diffs_usd, 2.5)), 1),
             "diff_hi_m": round(float(np.percentile(diffs_usd, 97.5)), 1),
             "pct_lo": round(float(np.percentile(pcts_usd, 2.5)), 1),
             "pct_hi": round(float(np.percentile(pcts_usd, 97.5)), 1),
+            "lives_lo": round(float(np.percentile(diffs_lives, 2.5)), 1),
+            "lives_hi": round(float(np.percentile(diffs_lives, 97.5)), 1),
         }
 
     # Track per-scenario crossing vectors & chosen sets for overlap & joint dollar-gap uncertainty
@@ -935,10 +953,72 @@ def run_closure_feasibility(
     gap_easy_spd_m = round(uncon["bt_usd_speed_m"] - easy25["bt_usd_speed_m"], 1)
     gap_prop_joint = _joint_usd_diff_ci(scenario_chosen["min_pct_0"], scenario_chosen["prop_weighted_rel"], "gap_prop")
     gap_easy_joint = _joint_usd_diff_ci(scenario_chosen["min_pct_0"], scenario_chosen["min_pct_75"], "gap_easy")
+    uncon_vs_haz_joint = _joint_usd_diff_ci(scenario_chosen["min_pct_0"], haz_ch, "uncon_vs_haz")
+    v_uncon = scenario_vecs["min_pct_0"]
+    v_prop = scenario_vecs["prop_weighted_rel"]
+    v_easy = scenario_vecs["min_pct_75"]
+    gap_prop_lives_uniform = round(gap_prop * default_killed, 1)
+    gap_prop_lives_speed = round(float(np.dot(v_uncon - v_prop, crossing_killed)), 1)
+    gap_easy_lives_speed = round(float(np.dot(v_uncon - v_easy, crossing_killed)), 1)
+    uncon_vs_haz_lives_speed = round(float(np.dot(v_uncon - v_haz, crossing_killed)), 1)
     n_hard_closures = max(uncon["closures"] - w_rel["closures"], 1)
     usd_per_hard_closure_k = round(1000.0 * gap_prop_spd_m / n_hard_closures, 0)
     usd_per_hard_closure_lo_k = round(1000.0 * gap_prop_joint["diff_lo_m"] / n_hard_closures, 0)
     usd_per_hard_closure_hi_k = round(1000.0 * gap_prop_joint["diff_hi_m"] / n_hard_closures, 0)
+
+    # 7b. Strictly state-level aggregate map of the incentive gap (no crossing-level detail!)
+    uncon_cl_set = {i for i, c in scenario_chosen["min_pct_0"].items() if c == "closure"}
+    prop_cl_set = {i for i, c in scenario_chosen["prop_weighted_rel"].items() if c == "closure"}
+    dropped_hard_set = uncon_cl_set - prop_cl_set
+    # Net speed-adjusted crash dollars of each individual dropped hard closure (net of its own diversion)
+    dropped_hard_usd_by_state: dict[str, float] = {}
+    for i in dropped_hard_set:
+        st_i = te["state"][i]
+        alt_j, sf = spill_map.get(i, (-1, 0.0))
+        net_u = float(y_test[i]) * float(crossing_cost_m[i]) - (
+            0.0 if alt_j < 0 else float(y_test[alt_j]) * sf * float(crossing_cost_m[alt_j])
+        )
+        dropped_hard_usd_by_state[st_i] = dropped_hard_usd_by_state.get(st_i, 0.0) + net_u
+
+    st_buckets: dict[str, dict[str, float]] = {}
+    for idx_i, st_i in enumerate(te["state"]):
+        b = st_buckets.setdefault(st_i, {
+            "uncon_closures": 0,
+            "prop_weighted_closures": 0,
+            "hard_closures_dropped": 0,
+            "net_gap_collisions": 0.0,
+            "net_gap_usd_m": 0.0,
+            "net_gap_lives": 0.0,
+        })
+        if idx_i in uncon_cl_set:
+            b["uncon_closures"] += 1
+        if idx_i in prop_cl_set:
+            b["prop_weighted_closures"] += 1
+        if idx_i in dropped_hard_set:
+            b["hard_closures_dropped"] += 1
+        dv_i = float(v_uncon[idx_i] - v_prop[idx_i])
+        if dv_i != 0.0:
+            b["net_gap_collisions"] += dv_i
+            b["net_gap_usd_m"] += dv_i * float(crossing_cost_m[idx_i])
+            b["net_gap_lives"] += dv_i * float(crossing_killed[idx_i])
+
+    state_gap_summary = sorted(
+        [
+            {
+                "state": st,
+                "uncon_closures": int(v["uncon_closures"]),
+                "prop_weighted_closures": int(v["prop_weighted_closures"]),
+                "hard_closures_dropped": int(v["hard_closures_dropped"]),
+                "hard_closures_usd_m": round(dropped_hard_usd_by_state.get(st, 0.0), 2),
+                "net_gap_collisions": round(v["net_gap_collisions"], 2),
+                "net_gap_usd_m": round(v["net_gap_usd_m"], 2),
+                "net_gap_lives": round(v["net_gap_lives"], 2),
+            }
+            for st, v in st_buckets.items()
+            if st != "UNKNOWN"
+        ],
+        key=lambda r: -r["hard_closures_usd_m"],
+    )
 
     payload = {
         "source_crossing_run_id": int(src_run_id),
@@ -970,6 +1050,7 @@ def run_closure_feasibility(
         "weighted_models": weighted_models,
         "severity_objective_variant": severity_objective_variant,
         "valuation": valuation,
+        "state_gap_summary": state_gap_summary,
         "policy_gap": {
             "unconstrained_bt_net": uncon["bt_net"],
             "prop_weighted_bt_net": w_rel["bt_net"],
@@ -984,6 +1065,10 @@ def run_closure_feasibility(
             "gap_uncon_vs_prop_weighted_speed_usd_m": gap_prop_spd_m,
             "gap_uncon_vs_prop_weighted_joint_ci_lo_m": gap_prop_joint["diff_lo_m"],
             "gap_uncon_vs_prop_weighted_joint_ci_hi_m": gap_prop_joint["diff_hi_m"],
+            "gap_uncon_vs_prop_weighted_lives_uniform": gap_prop_lives_uniform,
+            "gap_uncon_vs_prop_weighted_lives_speed": gap_prop_lives_speed,
+            "gap_uncon_vs_prop_weighted_lives_ci_lo": gap_prop_joint["lives_lo"],
+            "gap_uncon_vs_prop_weighted_lives_ci_hi": gap_prop_joint["lives_hi"],
             "incremental_hard_closures": int(n_hard_closures),
             "usd_per_hard_closure_k": int(usd_per_hard_closure_k),
             "usd_per_hard_closure_ci_lo_k": int(usd_per_hard_closure_lo_k),
@@ -993,6 +1078,12 @@ def run_closure_feasibility(
             "gap_uncon_vs_easiest25_speed_usd_m": gap_easy_spd_m,
             "gap_uncon_vs_easiest25_joint_ci_lo_m": gap_easy_joint["diff_lo_m"],
             "gap_uncon_vs_easiest25_joint_ci_hi_m": gap_easy_joint["diff_hi_m"],
+            "gap_uncon_vs_easiest25_lives_speed": gap_easy_lives_speed,
+            "gap_uncon_vs_easiest25_lives_ci_lo": gap_easy_joint["lives_lo"],
+            "gap_uncon_vs_easiest25_lives_ci_hi": gap_easy_joint["lives_hi"],
+            "uncon_vs_haz_lives_speed": uncon_vs_haz_lives_speed,
+            "uncon_vs_haz_lives_ci_lo": uncon_vs_haz_joint["lives_lo"],
+            "uncon_vs_haz_lives_ci_hi": uncon_vs_haz_joint["lives_hi"],
             "gap_uncon_vs_above_median": round(uncon["bt_net"] - med50["bt_net"], 1),
             "uncon_mean_closure_speed_mph": uncon["mean_closure_speed_mph"],
             "prop_weighted_mean_closure_speed_mph": w_rel["mean_closure_speed_mph"],

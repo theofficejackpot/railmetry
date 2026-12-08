@@ -1,5 +1,7 @@
 ---
-title: "Capital allocation"
+title: "Why don't the most valuable crossings get closed?"
+subtitle: "Where grade-crossing safety dollars go unspent—and why local agreement, not finding risky sites, is the bottleneck."
+pagetitle: "Capital allocation | Railmetry"
 ---
 
 ```{r}
@@ -50,10 +52,17 @@ if (have_runs) {
   cf_pareto <- as.data.frame(cf$pareto_curve)
   cf_wt <- as.data.frame(cf$weighted_models)
   cf_pp <- as.data.frame(cf$public_vs_private)
+  cf_st <- as.data.frame(cf$state_gap_summary)
   cf_gap <- cf$policy_gap
   cf_val <- cf$valuation
   cf_spd <- as.data.frame(cf_val$by_speed_band)
   cf_sev <- cf$severity_objective_variant
+  spd_ratio <- round(cf_spd$cost_per_collision_m[nrow(cf_spd)] / cf_spd$cost_per_collision_m[1])
+  w_rel <- cf_wt[cf_wt$code == "prop_weighted_rel", ]
+  ts_pre <- cf_wt[cf_wt$code == "two_stage_pre22", ]
+  ts_half <- cf_wt[cf_wt$code == "two_stage_half", ]
+  ts_act <- cf_wt[cf_wt$code == "two_stage_active25", ]
+  u0 <- cf_pareto[cf_pareto$code == "min_pct_0", ]
 }
 ```
 
@@ -64,51 +73,175 @@ cat("**Allocator runs not available yet.** Run `run_crossing_models.R`, `railmet
 knitr::knit_exit()
 ```
 
-Ranking risky grade crossings is only half the problem; deciding **which intervention to fund at
-which crossing under a fixed budget** is an operations-research problem. We pair our leak-free
-Stage 4 crossing risk model with Highway Safety Manual **Empirical Bayes** calibration, published
-**FHWA Crash Modification Factors (CMFs)**, 25-year lifecycle costs, and an exact **Multiple-Choice
-Knapsack MIP** (HiGHS) that accounts for **diverted highway traffic** when a crossing closes. Every
-portfolio is tested out-of-sample across **16 years of rolling 4-year backtests (`2010–2025`,
-`r format(pooled$total_test_collisions, big.mark = ",")` actual public at-grade collisions)** plus
-a **10-year fixed-allocation horizon (`2016–2025`, `r format(long10$inc_test, big.mark = ",")`
-collisions)**.
+::: {.grid}
+::: {.g-col-12 .g-col-md-4}
+::: {.stat .stat-accent}
+<div class="stat-big">`r sprintf("%+.0f%%", pooled$gain_mip_pct)`</div>
+more collisions prevented than hazard-ranked device upgrades at the same `$100M` budget (16-year out-of-sample backtest).
+:::
+:::
+::: {.g-col-12 .g-col-md-4}
+::: {.stat .stat-accent-teal}
+<div class="stat-big">`r paste0(spd_ratio, "×")`</div>
+deadlier collisions on fast main lines (`50+ mph`) than slow lines (`<25 mph`), where the highest-value closures sit.
+:::
+:::
+::: {.g-col-12 .g-col-md-4}
+::: {.stat .stat-accent-red}
+<div class="stat-big">`r sprintf("$%dK vs. $100K", cf_gap$usd_per_hard_closure_k)`</div>
+4-year societal safety value per hard closure (`r sprintf("[$%dK, $%dK]", cf_gap$usd_per_hard_closure_ci_lo_k, cf_gap$usd_per_hard_closure_ci_hi_k)`) against the federal closure incentive cap.
+:::
+:::
+:::
 
-**Main finding:** Collision-optimal closures could prevent roughly **`r round(elast_tab$bt_gain_vs_haz_pct[nrow(elast_tab)])`–`r round(pooled$gain_mip_pct)`% more collisions**
-than **hazard-ranked device upgrades** depending on traffic-diversion assumptions (`r sprintf("%+.1f%%", pooled$gain_mip_pct)` pooled across 16 years under the fitted NB elasticity; `r sprintf("%+.1f%%", elast_tab$bt_gain_vs_haz_pct[nrow(elast_tab)])` under worst-case linear spillover). Yet **engineering upgrades alone show no statistically significant gain (`r sprintf("%+.1f%%", pooled$gain_noc_pct)`, 95% CI spanning zero)**—so hazard-ranked device placement is already near-optimal—and real-world FRA history shows practitioners rarely close the highest-value closure candidates, instead installing active warning devices at `r sprintf("%.1f%%", 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1))` of them. Because the hardest-to-close crossings sit on faster main lines, moving from propensity-weighted closures to unconstrained optimal closures adds `r cf_gap$incremental_hard_closures` harder closures worth **`r sprintf("$%.1fM", cf_gap$gap_uncon_vs_prop_weighted_speed_usd_m)`** in 4-year speed-adjusted societal crash costs (**joint 95% CI `r sprintf("[$%.1fM, $%.1fM]", cf_gap$gap_uncon_vs_prop_weighted_joint_ci_lo_m, cf_gap$gap_uncon_vs_prop_weighted_joint_ci_hi_m)`**)—roughly **`r sprintf("$%dK", cf_gap$usd_per_hard_closure_k)` (`r sprintf("[$%dK, $%dK]", cf_gap$usd_per_hard_closure_ci_lo_k, cf_gap$usd_per_hard_closure_ci_hi_k)`) per hard closure over just four years**, against a federal Section 130 closure incentive capped at **`$100,000`** (23 U.S.C. § 130(i), plus any railroad match). **Implementation and local agreement—not identifying the right crossings—is the bottleneck.**
+## 1. The question
 
-*Baseline & responsible-use notes:* Real-world federal Section 130 and state programs fund both
-warning-device upgrades and closures; we label our gate-only comparator **hazard-ranked device
-upgrades** (a USDOT-style hazard index restricted to gates) so the comparison stays apples-to-apples.
-CMFs come from published studies and may not transfer to every site; only aggregate model outputs
-are published here, not site-level engineering recommendations.
+More than **`r format(m$n_crossings, big.mark = ",")` public at-grade highway–rail crossings** compete for a modest pool of public safety capital—roughly `$245M/yr` through the federal <abbr title="23 U.S.C. § 130: the Federal Highway Administration's Railway-Highway Crossings Program, the main federal formula grant for crossing safety upgrades and closures.">Section 130</abbr> program (plus `$600M/yr` in competitive Crossing Elimination grants under IIJA). States and railroads have to decide not just which crossings look dangerous, but **which intervention to buy at which site** under a fixed budget: flashing lights, automatic gates, four-quadrant gates, or closing a redundant crossing altogether.
 
-- **Runs:** `mckp_eb_v1` (`run_id =` `r run_alloc$run_id[1]`, allocated as of `2021-12-31` from
-  Stage 4 `run_id =` `r m$source_crossing_run_id`), `rolling_backtest_v1` (`run_id =`
-  `r run_roll$run_id[1]`, 10 point-in-time Form 71 snapshots across 5 origins from `2002-12-31` to
-  `2021-12-31`), and `closure_feasibility_v1` (`run_id =` `r run_feas$run_id[1]`, leak-free
-  historical closure-propensity model fit on `2015–2021`, validated on `2022–2025`), inventory as
-  of **`r format(as.Date(run_alloc$data_as_of[1]), "%b %d, %Y")`**.
-- **Scope (`2021-12-31`):** **`r format(m$n_crossings, big.mark = ",")`** open public at-grade
-  crossings, **`r format(dv$grade_sep_alternates_available, big.mark = ",")`** open public
-  grade-separated crossings (`RR Over`/`RR Under`) as zero-spillover diversion alternates,
-  **`r format(m$n_options, big.mark = ",")`** eligible crossing-treatment options, and
-  **`r format(m$closure_eligible_crossings, big.mark = ",")`** net-positive closure candidates
-  protected by **`r format(m$orphan_closure_pairs, big.mark = ",")`** directed closure-guard pairs
-  so every closed crossing's designated alternate stays open.
+To test where a `$100M` 25-year lifecycle budget goes furthest, we paired a leak-free crossing risk model calibrated with <abbr title="Highway Safety Manual Empirical Bayes: shrinks a structural regression prediction toward each crossing's own crash history to reduce regression-to-the-mean bias.">Empirical Bayes</abbr> and published FHWA <abbr title="Crash Modification Factor: a multiplier from highway safety studies representing the expected fraction of crashes remaining after an upgrade (e.g., CMF = 0.25 means 75% fewer crashes).">CMFs</abbr> with an exact <abbr title="Mixed-Integer Program: a mathematical optimizer (HiGHS) that picks at most one treatment per crossing to maximize expected collisions prevented under a fixed budget.">MIP</abbr> optimizer that accounts for **diverted road traffic** whenever a crossing closes. Every portfolio was scored strictly out-of-sample on **16 years of actual federal crash records (`2010–2025`, `r format(pooled$total_test_collisions, big.mark = ",")` collisions)** and checked against what states and railroads actually built.
 
-## Multi-regime validation: 16-year rolling backtest (`2010–2025`)
+```{r}
+#| label: fig-feasibility-pareto
+#| fig-height: 5.0
+#| fig-cap: "Safety vs. historical closure propensity ($100M lifecycle budget, 2022-2025 actual collisions prevented net of diverted traffic). Moving right accepts crossings that have historically been harder to close; the shaded gap shows the safety value left on the table between closures practitioners typically make and the closures that prevent the most crashes."
+p_line <- cf_pareto |> mutate(difficulty = 100 - mean_feas_percentile)
+w_pt <- cf_wt |> filter(code == "prop_weighted_rel") |> mutate(difficulty = 100 - mean_feas_percentile)
+p_uncon <- p_line |> filter(code == "min_pct_0")
+p_easy25 <- p_line |> filter(code == "min_pct_75")
+ggplot(p_line, aes(difficulty, bt_net)) +
+  annotate("rect", xmin = w_pt$difficulty, xmax = p_uncon$difficulty,
+           ymin = w_pt$bt_net, ymax = p_uncon$bt_net, fill = "#fee2e2", alpha = 0.45) +
+  geom_hline(yintercept = cf$bt_haz_baseline, linetype = "dashed", colour = "#d97706", linewidth = 0.7) +
+  annotate("text", x = 1.5, y = cf$bt_haz_baseline - 4.2, hjust = 0, size = 3.05, colour = "#b45309",
+           label = sprintf("Hazard-ranked device upgrades (%.1f collisions prevented)", cf$bt_haz_baseline)) +
+  geom_line(colour = "#1d4ed8", linewidth = 1.2) +
+  geom_point(colour = "#1d4ed8", size = 2.9) +
+  annotate("text", x = p_easy25$difficulty + 1.2, y = p_easy25$bt_net - 6.2, hjust = 0, size = 2.9, colour = "#1e40af",
+           fontface = "bold",
+           label = sprintf("Closures practitioners make\n(easiest 25%%: %.1f ≈ no closures)", p_easy25$bt_net)) +
+  geom_point(data = w_pt, aes(difficulty, bt_net), colour = "#0f766e", shape = 18, size = 5.2) +
+  annotate("segment", x = w_pt$difficulty - 1.5, xend = w_pt$difficulty - 6.0,
+           y = w_pt$bt_net + 2.5, yend = w_pt$bt_net + 10.0, colour = "#0f766e", linewidth = 0.5) +
+  annotate("text", x = w_pt$difficulty - 8.5, y = w_pt$bt_net + 15.5, hjust = 0.5, size = 2.95, colour = "#0f766e",
+           fontface = "bold",
+           label = sprintf("Propensity-weighted MIP\n(%.1f, %+.1f%%; %.0fth pct propensity)",
+                           w_pt$bt_net, w_pt$gain_vs_haz_pct, w_pt$mean_feas_percentile)) +
+  annotate("segment", x = p_uncon$difficulty - 1.8, xend = p_uncon$difficulty - 7.5,
+           y = p_uncon$bt_net + 0.5, yend = p_uncon$bt_net + 5.5, colour = "#1d4ed8", linewidth = 0.5) +
+  annotate("text", x = p_uncon$difficulty - 8.5, y = p_uncon$bt_net + 6.5, hjust = 1, size = 3.0, colour = "#1e3a8a",
+           fontface = "bold",
+           label = sprintf("Closures that matter most (%.1f, %+.1f%%)", p_uncon$bt_net, p_uncon$gain_vs_haz_pct)) +
+  annotate("segment", x = p_uncon$difficulty + 2.4, xend = p_uncon$difficulty + 2.4,
+           y = w_pt$bt_net, yend = p_uncon$bt_net,
+           colour = "#dc2626", linewidth = 0.9, linetype = "dotted") +
+  annotate("text", x = p_uncon$difficulty + 4.0, y = 0.5 * (w_pt$bt_net + p_uncon$bt_net), hjust = 0,
+           size = 2.95, colour = "#b91c1c", fontface = "bold",
+           label = sprintf("The gap: ~$%.0fM\n(+%.1f collisions, ~%.0f deaths / 4 yr)\n~$%dK per hard closure",
+                           cf_gap$gap_uncon_vs_prop_weighted_speed_usd_m,
+                           cf_gap$gap_uncon_vs_prop_weighted,
+                           cf_gap$gap_uncon_vs_prop_weighted_lives_speed,
+                           cf_gap$usd_per_hard_closure_k)) +
+  scale_x_continuous(limits = c(0, 118), breaks = seq(0, 80, 20),
+                     labels = function(x) paste0(x, ifelse(x == 0, "\n(no closures)", ifelse(x == 80, "\n(hardest to close)", "")))) +
+  scale_y_continuous(limits = c(194, max(p_uncon$bt_net, w_pt$bt_net + 22) + 12)) +
+  labs(x = "Lower historical closure propensity (100 minus propensity percentile)",
+       y = "Actual 2022-2025 collisions prevented (net of diversion)") +
+  theme_minimal()
+```
 
-All backtest metrics below report **CMF-weighted collisions at selected crossings, using actual
-held-out crash counts (net of diverted-traffic risk at alternate crossings for closures)**—referred
-to in shorthand as *collisions prevented*. Using FRA's historical Form 71 archive (`vhwz-raag`),
-we reconstructed point-in-time crossing snapshots back to `2002-12-31` and ran **four
-non-overlapping 4-year walk-forward tests** spanning **`2010–2025`**
-(**`r format(pooled$total_test_collisions, big.mark = ",")` actual collisions** across
-**`r format(pooled$unique_crossings_panel, big.mark = ",")` unique crossings**). At each origin
-(`2009`, `2013`, `2017`, `2021`), a fresh NB + HSM Empirical Bayes model and AADT elasticity
-$\hat{\beta}_{\text{aadt}}$ are fit strictly on the prior 7 years using its own pre-training
-snapshot, then allocate `$100M` as of the cutoff date.
+## 2. What the optimizer says
+
+Across all four non-overlapping 4-year backtest windows (`2010–2025`), an optimizer allowed to close redundant low-traffic crossings (<abbr title="Annual Average Daily Traffic: average number of road vehicles crossing per day in FRA's inventory.">AADT</abbr> `<= 500`, with an open public alternate within `0.5` miles) prevents **`r sprintf("%+.1f%%", pooled$gain_mip_pct)` more collisions** than **hazard-ranked device upgrades** (**`r sprintf("%.1f", pooled$bt_mip)`** net of diverted-traffic spillover vs. **`r sprintf("%.1f", pooled$bt_sec130)`**; crossing-clustered 95% CI **`r sprintf("[%+.1f, %+.1f]", pooled$boot_diff_mip_lo, pooled$boot_diff_mip_hi)`**). Even under worst-case linear traffic-diversion spillover (`beta = 1.00`), the advantage holds at **`r sprintf("%+.1f%%", elast_tab$bt_gain_vs_haz_pct[nrow(elast_tab)])`**, and a single `2015` allocation shows **zero horizon decay** over 10 full years (`2016–2025`: **`r sprintf("%+.1f%%", long10$gain_mip_pct)`**).
+
+Equally important is the negative result: **without closures, mathematical optimization barely improves on standard hazard rankings.** Restricting the exact same MIP to engineering upgrades alone drops the 16-year gain to **`r sprintf("%+.1f%%", pooled$gain_noc_pct)`** (95% CI **`r sprintf("[%+.1f, %+.1f]", pooled$boot_diff_noc_lo, pooled$boot_diff_noc_hi)`**, spanning zero). For deciding where to put gates and flashing lights, existing USDOT-style hazard rankings are already near-optimal. The entire optimization upside comes from selective consolidation of redundant crossings.
+
+## 3. The twist: practitioners rarely close the crossings that matter most
+
+An optimization result driven by closures invites a reality check: did states and railroads actually close the crossings the solver picked? Checking real-world FRA Form 71 records over the subsequent 10–12 years reveals the exact opposite:
+
+- **Practitioners closed the optimizer's closure picks slightly *less* often than other eligible crossings:** of the `r long10$closure_picks_n` crossings picked for closure in `2015`, **`r long10$closure_picks_closed_later` (`r sprintf("%.2f%%", long10$closure_pick_close_rate_pct)`)** closed by `2025`, compared with **`r sprintf("%.2f%%", long10$nonpick_elig_close_rate_pct)`** across all other closure-eligible crossings (`r sprintf("%.2fx", long10$closure_rate_lift)`). Over `2010–2021`, the pattern was identical (**`r sprintf("%.2f%%", v09$closure_pick_close_rate_pct)`** vs. **`r sprintf("%.2f%%", v09$nonpick_elig_close_rate_pct)`**, `r sprintf("%.2fx", v09$closure_rate_lift)`).
+- **Instead, practitioners spent capital upgrading those exact crossings:** **`r v09$closure_picks_upgraded_by_2021` of `r v09$closure_picks_n` (`r sprintf("%.1f%%", 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1))`)** of `2009`'s closure picks received a true active-warning device upgrade by `2021`—meaning **`r sprintf("%.1f%%", 100 * (v09$closure_picks_closed_by_2021 + v09$closure_picks_upgraded_by_2021) / max(v09$closure_picks_n, 1))`** were either closed or upgraded.
+
+Practitioners clearly recognize these crossings as dangerous—they just install warning devices at them instead of closing them.
+
+## 4. Why: the valuable closures sit where closing is hardest
+
+::: {.callout-note title="An illustrative crossing (composite, not a real site)"}
+*A two-lane county road crosses a 60-mph double-track main line with flashing lights but no gates. A paved road with a grade-separated overpass sits half a mile away. Closing the crossing would eliminate nearly all of its collision risk for roughly the lifecycle cost of installing flashing lights—yet crossings like this rarely close, because local residents face a longer detour, county officials absorb the political opposition, and status-quo incentives rarely compensate the community.*
+:::
+
+Because FRA's revision history records every actual closure, we fit a leak-free **historical closure-propensity model** (`2015–2021`, validated out-of-sample on `2022–2025`: ROC AUC **`r sprintf("%.3f", cf$auc_test_all)`** across all public crossings, **`r sprintf("%.3f", cf$auc_test_eligible)`** inside the closure-eligible pool, with a **`r sprintf("%.1fx", cf_q_elig$obs_rate_pct[5] / max(cf_q_elig$obs_rate_pct[1], 1e-6))`** monotonic closure-rate lift from the hardest to easiest quintile). It measures what practitioners *have done* under status-quo incentives, not physical impossibility.
+
+The model explains the paradox cleanly. Real-world closures favor quiet, single-track, unpaved, passive crossings with short detours (`OR = ` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "wd_passive"])` for passive vs. gated; `OR = ` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "log_tracks"])` for two main tracks vs. one; `OR = ` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "log_alt_dist"])` per `+1` mile of detour). Restricting the `$100M` optimizer to the **easiest 25% of closure candidates** (`r cf_pareto$closures[cf_pareto$code == "min_pct_75"]` closures) prevents **`r cf_gap$easiest_25pct_bt_net`** collisions—essentially identical to **zero closures (`r cf_gap$no_closures_bt_net`)**. Weighting closures by *relative* propensity captures **`r sprintf("%.1f%%", cf_gap$share_captured_by_prop_weighted_pct)`** of the closure upside (**`r sprintf("%.1f", w_rel$bt_net)`** collisions, **`r sprintf("%+.1f%%", w_rel$gain_vs_haz_pct)`**, 95% CI **`r sprintf("[%+.1f, %+.1f]", w_rel$boot_lo, w_rel$boot_hi)`**) while picking sites that actually closed at **`r sprintf("%.2fx", w_rel$real_close_lift_vs_elig)`** the baseline rate. The remaining **`r cf_gap$incremental_hard_closures` harder closures** sit on busier, faster main lines (**`r sprintf("%.1f mph", cf_gap$uncon_mean_closure_speed_mph)`** mean timetable speed vs. **`r sprintf("%.1f mph", cf_gap$prop_weighted_mean_closure_speed_mph)`** for propensity-weighted closures).
+
+## 5. What the gap is worth — in dollars, lives, and across states
+
+Collision severity climbs sharply with train speed. Across `2015–2021` FRA Form 57 outcomes grouped by Form 71 **timetable speed** (known before any crash occurs), USDOT 2024 societal crash costs (`$13.7M` Value of a Statistical Life plus a conservative `$206K` non-fatal injury floor—excluding property damage, train delay, and emergency response) rise **`r spd_ratio`×** from `< 25 mph` (**`r sprintf("$%.2fM", cf_spd$cost_per_collision_m[1])`**) to `50+ mph` (**`r sprintf("$%.2fM", cf_spd$cost_per_collision_m[nrow(cf_spd)])`**). Because the hardest-to-close crossings sit on faster lines, uniform crash valuation understates the gap by roughly a third:
+
+- **In lives:** At uniform severity (`r sprintf("%.4f", cf_val$by_period[["2022-2025"]]$mean_killed)` fatalities per collision), the **`r cf_gap$gap_uncon_vs_prop_weighted`-collision gap** between propensity-weighted closures and unconstrained optimal closures represents roughly **`r sprintf("%.1f", cf_gap$gap_uncon_vs_prop_weighted_lives_uniform)` expected deaths every four years** per `$100M` program. Adjusting for the higher timetable speeds on those corridors raises the estimate to roughly **`r sprintf("%.1f", cf_gap$gap_uncon_vs_prop_weighted_lives_speed)` expected deaths every four years (joint 95% CI `r sprintf("[%.1f, %.1f]", cf_gap$gap_uncon_vs_prop_weighted_lives_ci_lo, cf_gap$gap_uncon_vs_prop_weighted_lives_ci_hi)`)**—or **`r sprintf("%.1f", cf_gap$gap_uncon_vs_easiest25_lives_speed)` deaths (`r sprintf("[%.1f, %.1f]", cf_gap$gap_uncon_vs_easiest25_lives_ci_lo, cf_gap$gap_uncon_vs_easiest25_lives_ci_hi)`)** compared with easy-only closures.
+- **In dollars vs. the `$100K` cap:** Over just four years, that same gap is worth **`r sprintf("$%.1fM", cf_gap$gap_uncon_vs_prop_weighted_usd_m)`** at uniform severity and **`r sprintf("$%.1fM", cf_gap$gap_uncon_vs_prop_weighted_speed_usd_m)` speed-adjusted (joint 95% CI `r sprintf("[$%.1fM, $%.1fM]", cf_gap$gap_uncon_vs_prop_weighted_joint_ci_lo_m, cf_gap$gap_uncon_vs_prop_weighted_joint_ci_hi_m)`)** across crossing sampling, CMF uncertainty, and speed-band severity (`r sprintf("$%.1fM", cf_gap$gap_uncon_vs_easiest25_speed_usd_m)`, CI `r sprintf("[$%.1fM, $%.1fM]", cf_gap$gap_uncon_vs_easiest25_joint_ci_lo_m, cf_gap$gap_uncon_vs_easiest25_joint_ci_hi_m)` above easy-only closures). Spread across the **`r cf_gap$incremental_hard_closures` incremental hard closures**, that is roughly **`r sprintf("$%dK", cf_gap$usd_per_hard_closure_k)` (`r sprintf("[$%dK, $%dK]", cf_gap$usd_per_hard_closure_ci_lo_k, cf_gap$usd_per_hard_closure_ci_hi_k)`) of 4-year safety value per closure**—even the lower bound is more than 2.5× the **`$100,000` federal Section 130 closure incentive cap** (`23 U.S.C. § 130(i)`, plus any railroad match).
+
+```{r}
+#| label: fig-state-gap-map
+#| fig-height: 4.3
+#| fig-cap: "State-level aggregate 4-year speed-adjusted crash costs ($M) at the hard-to-close crossings that drop out of the $100M national portfolio under historical closure-propensity weighting (contiguous U.S., state totals only—no crossing-level detail)."
+us_st <- ggplot2::map_data("state")
+st_map <- cf_st |>
+  mutate(region = tolower(state)) |>
+  select(region, hard_closures_dropped, hard_closures_usd_m, net_gap_usd_m)
+map_df <- us_st |>
+  left_join(st_map, by = "region") |>
+  mutate(fill_usd = ifelse(is.na(hard_closures_usd_m) | hard_closures_usd_m <= 0.05, NA_real_, hard_closures_usd_m))
+
+ggplot(map_df, aes(long, lat, group = group, fill = fill_usd)) +
+  geom_polygon(colour = "white", linewidth = 0.25) +
+  coord_quickmap() +
+  scale_fill_gradientn(
+    colours = c("#fee2e2", "#f87171", "#dc2626", "#7f1d1d"),
+    na.value = "#f1f5f9",
+    labels = function(x) paste0("$", round(x), "M"),
+    name = "4-yr crash cost at\nhard-to-close sites\n(grey = none / <$0.1M)"
+  ) +
+  theme_void() +
+  theme(legend.position = "right", legend.title = element_text(size = 9))
+```
+
+```{r}
+#| results: asis
+top5 <- head(cf_st, 5)
+cat(sprintf(
+  "Aggregated strictly to the state level (zero site-level recommendations), hard-to-close high-severity crossings concentrate along major freight and passenger corridors—led by **%s** (`$%.1fM` across `%d` dropped hard closures), **%s** (`$%.1fM`, `%d`), **%s** (`$%.1fM`, `%d`), **%s** (`$%.1fM`, `%d`), and **%s** (`$%.1fM`, `%d`).\n",
+  tools::toTitleCase(tolower(top5$state[1])), top5$hard_closures_usd_m[1], top5$hard_closures_dropped[1],
+  tools::toTitleCase(tolower(top5$state[2])), top5$hard_closures_usd_m[2], top5$hard_closures_dropped[2],
+  tools::toTitleCase(tolower(top5$state[3])), top5$hard_closures_usd_m[3], top5$hard_closures_dropped[3],
+  tools::toTitleCase(tolower(top5$state[4])), top5$hard_closures_usd_m[4], top5$hard_closures_dropped[4],
+  tools::toTitleCase(tolower(top5$state[5])), top5$hard_closures_usd_m[5], top5$hard_closures_dropped[5]
+))
+```
+
+## 6. What would change it
+
+Under a realistic **two-stage decision model**—where an agency spends `$20K` on closure outreach and falls back to installing an engineering warning device if local negotiations fail—status-quo 4-year closure rates (`1–3%`) justify almost zero closure attempts (`0–2` attempts), because the upfront outreach cost outweighs expected capital savings when negotiations almost always stall. Raising closure agreement rates is the lever that unlocks the safety gap—and checking an alternative **severity-weighted MIP** that maximizes avoided crash dollars directly confirms the portfolio is robust to the objective (`r sprintf("%.1f%%", cf_sev$crossing_overlap_with_col_mip_pct)` crossing overlap, **`r sprintf("%+.1f%%", cf_sev$usd_gain_vs_col_mip_pct)`** vs. collision-count MIP, **`r sprintf("%+.1f%%", cf_sev$usd_gain_vs_haz_pct)`** vs. hazard-ranked device upgrades).
+
+**The railroad's own share of the benefit (natural next step):** Closing high-speed main-line crossings does not benefit only road users. It also directly saves the railroad **equipment and track damage** (reported in FRA Form 57 damage fields), the **present value of avoided active-warning-device maintenance**, **fewer train delays**, and **lower liability exposure**. Splitting total closure value into *public share* and *railroad share* would show where railroads can rationally contribute above the minimum statutory matching payment—reframing high-value closures as a shared corridor investment rather than a mandate.
+
+::: {.callout-tip title="For planners"}
+1. **Don't overhaul device rankings—focus innovation on closures.** Standard USDOT-style hazard rankings are already within statistical noise of an exact MIP for gate and flashing-light placement (`r sprintf("%+.1f%%", pooled$gain_noc_pct)`, 95% CI spanning zero over 16 years).
+2. **Match closure incentives to corridor speed, not flat caps.** At `r sprintf("~$%dK", cf_gap$usd_per_hard_closure_k)` of 4-year societal safety value per hard closure (and a `r paste0(spd_ratio, "×")` fatality-cost gradient from slow to fast lines), a flat `$100,000` federal cap under-prices the crossings where local agreement is hardest and most valuable.
+3. **Structure fast-corridor closures as public–railroad co-investments.** Pair federal Section 130 / Crossing Elimination funds with railroad matching contributions sized to avoided device O&M, delay, and collision-damage savings—or use propensity-weighted portfolios to capture `r sprintf("~%.0f%%", cf_gap$share_captured_by_prop_weighted_pct)` of the closure upside immediately while building an incentive program for the hardest sites.
+:::
+
+---
+
+## How we know
+
+Everything above rests on out-of-sample historical validation, diverted-traffic accounting, and joint uncertainty propagation. Open the tabs and details below to inspect every backtest window, sensitivity check, model table, and caveat.
+
+::: {.panel-tabset}
+
+### 16-yr & 10-yr backtests
+
+All backtest metrics report **CMF-weighted collisions at selected crossings, using actual held-out crash counts (net of diverted-traffic risk at alternate crossings for closures)**—referred to in shorthand as *collisions prevented*. Using FRA's historical Form 71 archive (`vhwz-raag`), we reconstructed point-in-time crossing snapshots back to `2002-12-31` and ran **four non-overlapping 4-year walk-forward tests** spanning **`2010–2025`** (**`r format(pooled$total_test_collisions, big.mark = ",")` actual collisions** across **`r format(pooled$unique_crossings_panel, big.mark = ",")` unique crossings**). At each origin (`2009`, `2013`, `2017`, `2021`), a fresh NB + HSM Empirical Bayes model and AADT elasticity $\hat{\beta}_{\text{aadt}}$ are fit strictly on the prior 7 years using its own pre-training snapshot, then allocate `$100M` as of the cutoff date.
 
 ```{r}
 #| label: fig-rolling-regimes
@@ -163,7 +296,7 @@ bind_rows(
 ```{r}
 #| results: asis
 cat(sprintf(
-  "*(GS = closures diverting directly to a nearby grade-separated overpass/underpass with zero added risk; brackets show 95%% paired crossing-clustered bootstrap CIs on the collision difference vs. hazard-ranked device upgrades.)*\n\nPooled across **16 years (`%s` collisions)**, the full MIP beats hazard-ranked device upgrades in **every window** (`%+.1f%%` to `%+.1f%%`), totaling **%.1f net of collisions added at alternate crossings** (`%.1f` gross minus `%.1f` diverted-traffic spillover) versus **%.1f** (**%+.1f%%**; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing-clustered bootstrap 95%% CI **[%+.1f, %+.1f]** collisions) and holding consistently at smaller budgets (`$25M`: **%+.1f%%**, `$50M`: **%+.1f%%**, `$100M`: **%+.1f%%**). Accounting for diverted highway traffic—including zero-spillover diversions to nearby grade-separated bridges and underpasses—did not weaken the pooled 16-year advantage. Removing closures drops the 16-year advantage to **%+.1f%%** (`%.1f` vs. `%.1f`, 95%% CI **[%+.1f, %+.1f]**), confirming at %.1fx the sample size that hazard-ranked device upgrades are already near the engineering-only frontier.\n",
+  "*(GS = closures diverting directly to a nearby grade-separated overpass/underpass with zero added risk; brackets show 95%% paired crossing-clustered bootstrap CIs on the collision difference vs. hazard-ranked device upgrades.)*\n\nPooled across **16 years (`%s` collisions)**, the full MIP beats hazard-ranked device upgrades in **every window** (`%+.1f%%` to `%+.1f%%`), totaling **%.1f net of collisions added at alternate crossings** (`%.1f` gross minus `%.1f` diverted-traffic spillover) versus **%.1f** (**%+.1f%%**; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing-clustered bootstrap 95%% CI **[%+.1f, %+.1f]** collisions) and holding consistently at smaller budgets (`$25M`: **%+.1f%%**, `$50M`: **%+.1f%%**, `$100M`: **%+.1f%%**). Removing closures drops the 16-year advantage to **%+.1f%%** (`%.1f` vs. `%.1f`, 95%% CI **[%+.1f, %+.1f]**), confirming at %.1fx the sample size that hazard-ranked device upgrades are already near the engineering-only frontier.\n",
   format(pooled$total_test_collisions, big.mark = ","),
   min(origins_df$gain_mip_pct), max(origins_df$gain_mip_pct),
   pooled$bt_mip, pooled$bt_mip_gross, pooled$bt_spillover, pooled$bt_sec130, pooled$gain_mip_pct,
@@ -178,20 +311,61 @@ cat(sprintf(
 ))
 ```
 
-## Diverted-traffic accounting & elasticity sensitivity
+#### 10-year long-horizon durability (`2016–2025`) & real-world outcome audit
 
-Closing a crossing does not make its road traffic disappear; drivers divert to the nearest open
-alternate crossing. For every closure candidate $i$ (`AADT <= 500`, open public alternate within
-`0.5` miles), we locate the nearest open public crossing as of the allocation date across both
-at-grade crossings and grade-separated bridges/underpasses (`RR Over`/`RR Under`):
+Because crossing upgrades are 25-year assets, we also test **horizon decay**: fit the model once on `2009–2015` (using the `2008-12-31` snapshot), allocate **`$100M` once on `2015-12-31`**, and track realized net collisions prevented year-by-year from Year 1 (`2016`) through Year 10 (`2025`, **`r format(long10$inc_test, big.mark = ",")` actual collisions**).
+
+```{r}
+#| label: fig-long10
+#| fig-cap: "10-year long-horizon backtest: cumulative CMF-weighted actual collisions prevented (2016-2025, net of diverted traffic) from a single $100M allocation chosen on 2015-12-31."
+yr10_long <- bind_rows(
+  yr10 |> transmute(year, Policy = "Exact MIP (upgrades + closures)", cum = cum_mip),
+  yr10 |> transmute(year, Policy = "Exact MIP (engineering upgrades only)", cum = cum_noc),
+  yr10 |> transmute(year, Policy = "Hazard-ranked device upgrades", cum = cum_sec130),
+  yr10 |> transmute(year, Policy = "Exposure-only gates", cum = cum_exp)
+) |> mutate(Policy = factor(Policy, levels = c(
+  "Exact MIP (upgrades + closures)", "Exact MIP (engineering upgrades only)",
+  "Hazard-ranked device upgrades", "Exposure-only gates"
+)))
+ggplot(yr10_long, aes(year, cum, colour = Policy)) +
+  geom_line(linewidth = 1.15) + geom_point(size = 2.1) +
+  scale_x_continuous(breaks = 2016:2025) +
+  scale_colour_manual(values = c("#1d4ed8", "#0f766e", "#d97706", "#64748b")) +
+  labs(x = "Calendar year (Years 1-10 after 2015-12-31 allocation)",
+       y = "Cumulative actual collisions prevented (net of diversion)", colour = NULL) +
+  theme_minimal() + theme(legend.position = "top") + guides(colour = guide_legend(ncol = 2))
+```
+
+```{r}
+#| results: asis
+cat(sprintf(
+  "Over **10 full years**, the single `2015-12-31` portfolio shows **no horizon decay**: `%+.1f%%` in Year 1 (`2016`), `%+.1f%%` through Year 5 (`2020`), and **%+.1f%%** through Year 10 (`2025`: **%.1f net** [`%.1f` gross minus `%.1f` spillover] vs. **%.1f** for hazard-ranked device upgrades; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing bootstrap 95%% CI **[%+.1f, %+.1f]**; engineering-only MIP **%+.1f%%**, 95%% CI **[%+.1f, %+.1f]**; exposure-only gates `%.1f`).\n\n**Real-world execution audit:** Over `2016–2025`, `%d` of `%d` (`%.1f%%`) of MIP's picks received true active-warning upgrades versus `%d` of `%d` (`%.1f%%`) for hazard-ranked device picks—lowering their subsequent observed crash counts, so the realized 10-year `%+.1f%%` gain is likely conservative. Across `2010–2021`, `%d` of `%d` (`%.1f%%`) of `2009`'s closure picks were upgraded and `%d` (`%.2f%%`) closed (`%.1f%%` total addressed), explaining why optimal closures fell from `%d` (`2009`) to `%d` (`2021`).\n",
+  yr10$cum_gain_mip_pct[yr10$year == 2016],
+  yr10$cum_gain_mip_pct[yr10$year == 2020],
+  long10$gain_mip_pct, long10$cum_mip, long10$cum_mip_gross, long10$cum_spillover, long10$cum_sec130,
+  long10$cmf_gain_mip_pct_p05, long10$cmf_gain_mip_pct_p95,
+  long10$boot_diff_mip_lo, long10$boot_diff_mip_hi,
+  long10$gain_noc_pct, long10$boot_diff_noc_lo, long10$boot_diff_noc_hi,
+  long10$cum_exp,
+  long10$real_upgraded_later, long10$mip_crossings, 100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
+  long10$sec130_real_upgraded_later, long10$sec130_crossings, 100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1),
+  long10$gain_mip_pct,
+  v09$closure_picks_upgraded_by_2021, v09$closure_picks_n, 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1),
+  v09$closure_picks_closed_by_2021, v09$closure_pick_close_rate_pct,
+  100 * (v09$closure_picks_closed_by_2021 + v09$closure_picks_upgraded_by_2021) / max(v09$closure_picks_n, 1),
+  origins_df$mip_closures[origins_df$name == "origin_2009"],
+  origins_df$mip_closures[origins_df$name == "origin_2021"]
+))
+```
+
+### Diverted traffic
+
+Closing a crossing does not make its road traffic disappear; drivers divert to the nearest open alternate crossing. For every closure candidate $i$ (`AADT <= 500`, open public alternate within `0.5` miles), we locate the nearest open public crossing as of the allocation date across both at-grade crossings and **`r format(dv$grade_sep_alternates_available, big.mark = ",")`** open public grade-separated bridges/underpasses (`RR Over`/`RR Under`):
 
 - If the nearest alternate is **grade-separated**, added at-grade collision risk is **zero**.
-- If the nearest alternate is **at-grade** crossing $j$, diverting traffic $V_i$ increases $j$'s
-  expected collisions via our fitted Stage 4 NB elasticity $\hat{\beta}_{\text{aadt}}$:
+- If the nearest alternate is **at-grade** crossing $j$, diverting traffic $V_i$ increases $j$'s expected collisions via our fitted Stage 4 NB elasticity $\hat{\beta}_{\text{aadt}}$:
   $$\Delta\lambda_j = \lambda_{j,\text{EB}} \left[\left(\frac{1 + V_j + V_i}{1 + V_j}\right)^{\hat{\beta}_{\text{aadt}}} - 1\right]$$
-  We subtract $\Delta\lambda_j$ in both the MIP objective and the held-out backtest, drop any
-  closure with non-positive net benefit, and enforce $x_{i,\text{close}} + x_{j,\text{close}} \le 1$
-  so every closed crossing's designated alternate stays open (blocking mutual pairs and multi-crossing chains).
+  We subtract $\Delta\lambda_j$ in both the MIP objective and the held-out backtest, drop any closure with non-positive net benefit, and enforce $x_{i,\text{close}} + x_{j,\text{close}} \le 1$ across **`r format(m$orphan_closure_pairs, big.mark = ",")`** directed closure-guard pairs so every closed crossing's designated alternate stays open (blocking mutual pairs and multi-crossing chains).
 
 ```{r}
 elast_tab |> transmute(
@@ -219,110 +393,9 @@ cat(sprintf(
 ))
 ```
 
-## Optimal isn't implemented: what practitioners actually did
+### Propensity, two-stage & severity
 
-An optimization result that relies on crossing closures raises an immediate question: do states
-and railroads actually close the crossings the solver selects? Checking real-world end-of-window
-FRA Form 71 records across both `2010–2021` and `2016–2025` shows the opposite—and turns a model
-caveat into the study's central practical takeaway.
-
-```{r}
-#| results: asis
-cat(sprintf(
-  "- **Practitioners closed the optimizer's picks slightly *less* often than other eligible crossings:** of the `%d` crossings picked for closure in `2015`, **`%d` (`%.2f%%`)** were actually closed by `2025`, compared with **`%.2f%%`** across all other closure-eligible (`AADT <= 500`, alternate `<= 0.5` mi) crossings (`%.2fx`). Across `2010–2021`, **`%d` of `%d` (`%.2f%%`)** of `2009`'s closure picks closed versus **`%.2f%%`** of non-picked eligible crossings (`%.2fx`).\n- **Instead, practitioners installed active warning devices at those exact crossings:** **`%d` of `%d` (`%.1f%%`)** of `2009`'s closure picks received a **true active-warning tier upgrade** (passive to FLS/gates, FLS to gates, or 2-quad to 4-quad; excluding passive swaps and closure recodes) by `2021`—meaning **`%.1f%%`** of `2009`'s closure picks were either closed or upgraded by `2021`, explaining why optimal closures fell from `%d` (`2009`) to `%d` (`2021`). Over `2016–2025`, **`%d` of `%d` (`%.1f%%`)** of MIP's picks received true active-warning upgrades versus **`%d` of `%d` (`%.1f%%`)** for hazard-ranked device picks.\n\n**Why this happens:** practitioners clearly recognize these crossings as risky—they spend real capital upgrading them. Because the optimizer selects the closure candidates with the highest collision risk, those sites tend to be the busier, more heavily used crossings within the `AADT <= 500` pool, where closure brings sharper local opposition, longer detours, and harder negotiations. Real-world closures go to crossings that are *easy* to close rather than the ones that are most *valuable* to close. **Implementation and local agreement (historical closure propensity)—not identifying the right crossings—is the binding constraint.**\n",
-  long10$closure_picks_n, long10$closure_picks_closed_later, long10$closure_pick_close_rate_pct,
-  long10$nonpick_elig_close_rate_pct, long10$closure_rate_lift,
-  v09$closure_picks_closed_by_2021, v09$closure_picks_n, v09$closure_pick_close_rate_pct,
-  v09$nonpick_elig_close_rate_pct, v09$closure_rate_lift,
-  v09$closure_picks_upgraded_by_2021, v09$closure_picks_n, 100 * v09$closure_picks_upgraded_by_2021 / max(v09$closure_picks_n, 1),
-  100 * (v09$closure_picks_closed_by_2021 + v09$closure_picks_upgraded_by_2021) / max(v09$closure_picks_n, 1),
-  origins_df$mip_closures[origins_df$name == "origin_2009"],
-  origins_df$mip_closures[origins_df$name == "origin_2021"],
-  long10$real_upgraded_later, long10$mip_crossings, 100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
-  long10$sec130_real_upgraded_later, long10$sec130_crossings, 100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1)
-))
-```
-
-## Historical closure propensity, two-stage decisions & the dollar incentive gap
-
-Because FRA's revision history records every actual closure, we can model **historical closure
-propensity**—what practitioners *have done* under status-quo incentives, rather than hard physical
-feasibility (a crossing with a long detour scores low partly because closing it is hard and partly
-because, without incentives, nobody tried). We fit an L2-regularized logistic regression strictly
-on `2014-12-31` open public at-grade crossings predicting actual closure by `2021-12-31`
-(`r format(cf$closed_train, big.mark = ",")` closures across
-`r format(cf$n_train, big.mark = ",")` geocoded crossings, `r sprintf("%.2f%%", cf$train_close_rate_pct)`)
-from structural features—AADT, detour distance to nearest alternate (and grade-separated flag),
-trains/day, main tracks, traffic lanes, road surface, nearby intersection, warning device, and land
-use—and validate strictly out-of-sample on `2021-12-31` crossings closed by `2025-12-31`
-(`r format(cf$closed_test, big.mark = ",")` closures, `r sprintf("%.2f%%", cf$test_close_rate_pct)`).
-For context, private crossings close roughly `2–3x` faster than public crossings
-(`r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2015-2021 (7 yr)" & cf_pp$crossing_type == "Private"])`
-vs. `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2015-2021 (7 yr)" & cf_pp$crossing_type == "Public"])`
-in `2015–2021`; `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2022-2025 (4 yr)" & cf_pp$crossing_type == "Private"])`
-vs. `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2022-2025 (4 yr)" & cf_pp$crossing_type == "Public"])`
-in `2022–2025`), underscoring how much harder public road closures are to negotiate.
-
-- **Held-out ranking & calibration drift (`2022–2025`):** ROC AUC = **`r sprintf("%.3f", cf$auc_test_all)`**
-  across all public at-grade crossings (`r sprintf("%.3f", cf$auc_train)` train) and
-  **`r sprintf("%.3f", cf$auc_test_eligible)`** within the narrow `AADT <= 500`, alternate `<= 0.5`
-  mile eligible pool, where actual `2022–2025` closure rates rise monotonically by
-  **`r sprintf("%.1fx", cf_q_elig$obs_rate_pct[5] / max(cf_q_elig$obs_rate_pct[1], 1e-6))`** from
-  the lowest-propensity quintile (**`r sprintf("%.2f%%", cf_q_elig$obs_rate_pct[1])`**) to the
-  highest (**`r sprintf("%.2f%%", cf_q_elig$obs_rate_pct[5])`**). Because overall U.S. closure rates
-  slowed between `2015–2021` (~`r sprintf("%.2f%%/yr", cf$train_close_rate_pct / 7)`) and `2022–2025`
-  (~`r sprintf("%.2f%%/yr", cf$test_close_rate_pct / 4)`), raw predicted probabilities
-  overstate recent closure levels even though ranking holds; the propensity-weighted MIP avoids
-  level drift by using *relative* propensity, and the two-stage decision model below recalibrates
-  strictly to the pre-2022 4-year rate (`r sprintf("%.2f%%", cf$pre22_4yr_close_rate_pct)`) plus a
-  leak-free half-rate sensitivity (`r sprintf("%.2f%%", cf$half_pre22_4yr_close_rate_pct)`).
-- **Easy closures are low-value:** restricting closures to the easiest 25% of candidates
-  (`r cf_pareto$closures[cf_pareto$code == "min_pct_75"]` closures) nets
-  **`r cf_gap$easiest_25pct_bt_net`** collisions—essentially identical to zero closures
-  (`r cf_gap$no_closures_bt_net`)—explaining in a single line why status-quo closure programs have
-  not captured these safety gains.
-
-```{r}
-#| label: fig-feasibility-pareto
-#| fig-cap: "Safety vs. historical closure propensity ($100M lifecycle budget, 2022-2025 actual collisions prevented net of diverted traffic). Moving right accepts sites with progressively lower historical closure propensity; the shaded incentive gap shows avoided crash costs under USDOT 2024 valuation (uniform and timetable-speed-adjusted)."
-p_line <- cf_pareto |> mutate(difficulty = 100 - mean_feas_percentile)
-w_pt <- cf_wt |> filter(code == "prop_weighted_rel") |> mutate(difficulty = 100 - mean_feas_percentile)
-p_uncon <- p_line |> filter(code == "min_pct_0")
-p_easy25 <- p_line |> filter(code == "min_pct_75")
-ggplot(p_line, aes(difficulty, bt_net)) +
-  annotate("rect", xmin = w_pt$difficulty, xmax = p_uncon$difficulty,
-           ymin = w_pt$bt_net, ymax = p_uncon$bt_net, fill = "#fee2e2", alpha = 0.45) +
-  geom_hline(yintercept = cf$bt_haz_baseline, linetype = "dashed", colour = "#d97706", linewidth = 0.7) +
-  annotate("text", x = 2, y = cf$bt_haz_baseline - 4.5, hjust = 0, size = 3.1, colour = "#b45309",
-           label = sprintf("Hazard-ranked device upgrades (%.1f)", cf$bt_haz_baseline)) +
-  geom_line(colour = "#1d4ed8", linewidth = 1.15) +
-  geom_point(colour = "#1d4ed8", size = 2.8) +
-  annotate("text", x = p_easy25$difficulty + 1.5, y = p_easy25$bt_net - 5.5, hjust = 0, size = 2.85, colour = "#1e40af",
-           label = sprintf("Easiest 25%% (%.1f ≈ no closures)", p_easy25$bt_net)) +
-  geom_point(data = w_pt, aes(difficulty, bt_net), colour = "#0f766e", shape = 18, size = 5) +
-  annotate("segment", x = w_pt$difficulty - 1.5, xend = w_pt$difficulty - 5.5,
-           y = w_pt$bt_net + 2.5, yend = w_pt$bt_net + 9.5, colour = "#0f766e", linewidth = 0.45) +
-  annotate("text", x = w_pt$difficulty - 7.5, y = w_pt$bt_net + 14.5, hjust = 0.5, size = 3.0, colour = "#0f766e",
-           fontface = "bold",
-           label = sprintf("Propensity-weighted MIP\n(%.1f, %+.1f%%; %.0fth pct propensity)",
-                           w_pt$bt_net, w_pt$gain_vs_haz_pct, w_pt$mean_feas_percentile)) +
-  annotate("segment", x = p_uncon$difficulty + 2.5, xend = p_uncon$difficulty + 2.5,
-           y = w_pt$bt_net, yend = p_uncon$bt_net,
-           colour = "#dc2626", linewidth = 0.85, linetype = "dotted") +
-  annotate("text", x = p_uncon$difficulty + 4.2, y = 0.5 * (w_pt$bt_net + p_uncon$bt_net), hjust = 0,
-           size = 2.9, colour = "#b91c1c", fontface = "bold",
-           label = sprintf("Incentive gap: +%.1f collisions\n~$%.0fM uniform / ~$%.0fM speed-adj.\n(~$%dK/closure, 4-yr USDOT)",
-                           cf_gap$gap_uncon_vs_prop_weighted,
-                           cf_gap$gap_uncon_vs_prop_weighted_usd_m,
-                           cf_gap$gap_uncon_vs_prop_weighted_speed_usd_m,
-                           cf_gap$usd_per_hard_closure_k)) +
-  scale_x_continuous(limits = c(0, 114), breaks = seq(0, 80, 20),
-                     labels = function(x) paste0(x, ifelse(x == 0, "\n(no closures)", ifelse(x == 80, "\n(lowest propensity)", "")))) +
-  scale_y_continuous(limits = c(195, max(p_uncon$bt_net, w_pt$bt_net + 22) + 6)) +
-  labs(x = "Lower historical closure propensity (100 minus propensity percentile)",
-       y = "Actual 2022-2025 collisions prevented (net of diversion)") +
-  theme_minimal()
-```
+We fit an L2-regularized logistic regression strictly on `2014-12-31` open public at-grade crossings predicting actual closure by `2021-12-31` (`r format(cf$closed_train, big.mark = ",")` closures across `r format(cf$n_train, big.mark = ",")` geocoded crossings, `r sprintf("%.2f%%", cf$train_close_rate_pct)`) from structural features—AADT, detour distance to nearest alternate (and grade-separated flag), trains/day, main tracks, traffic lanes, road surface, nearby intersection, warning device, and land use—and validate strictly out-of-sample on `2021-12-31` crossings closed by `2025-12-31` (`r format(cf$closed_test, big.mark = ",")` closures, `r sprintf("%.2f%%", cf$test_close_rate_pct)`). For context, private crossings close `2–3x` faster than public crossings (`r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2015-2021 (7 yr)" & cf_pp$crossing_type == "Private"])` vs. `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2015-2021 (7 yr)" & cf_pp$crossing_type == "Public"])` in `2015–2021`; `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2022-2025 (4 yr)" & cf_pp$crossing_type == "Private"])` vs. `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2022-2025 (4 yr)" & cf_pp$crossing_type == "Public"])` in `2022–2025`). Because overall U.S. public closure rates slowed between `2015–2021` (~`r sprintf("%.2f%%/yr", cf$train_close_rate_pct / 7)`) and `2022–2025` (~`r sprintf("%.2f%%/yr", cf$test_close_rate_pct / 4)`), the propensity-weighted MIP uses *relative* propensity and the two-stage decision model recalibrates strictly to the leak-free pre-2022 4-year rate (`r sprintf("%.2f%%", cf$pre22_4yr_close_rate_pct)`) plus a half-rate sensitivity (`r sprintf("%.2f%%", cf$half_pre22_4yr_close_rate_pct)`).
 
 ```{r}
 bind_rows(cf_pareto, cf_wt) |> transmute(
@@ -342,31 +415,12 @@ bind_rows(cf_pareto, cf_wt) |> transmute(
 
 ```{r}
 #| results: asis
-w_rel <- cf_wt[cf_wt$code == "prop_weighted_rel", ]
-ts_pre <- cf_wt[cf_wt$code == "two_stage_pre22", ]
-ts_half <- cf_wt[cf_wt$code == "two_stage_half", ]
-ts_act <- cf_wt[cf_wt$code == "two_stage_active25", ]
-u0 <- cf_pareto[cf_pareto$code == "min_pct_0", ]
-spd_ratio <- round(cf_spd$cost_per_collision_m[nrow(cf_spd)] / cf_spd$cost_per_collision_m[1])
 cat(sprintf(
-  "**Two-stage decision model (attempt closure → fall back to device upgrade):** In practice, an agency does not forfeit a closure budget if negotiations fail—it pays a negotiation/study cost (`$20K`) and falls back to installing an engineering warning device on that crossing rather than walking away at `$0` (`expected cost = $20K + p*closure + (1-p)*device`, `expected benefit = p*closure + (1-p)*device`, with directed alternate-crossing guards enforced across closure attempts). Under status-quo 4-year closure rates (`%.2f%%` pre-2022 rate, or `%.2f%%` half-rate sensitivity), the two-stage solver selects only **`%d`–`%d` closure attempts** (`%.1f`–`%.1f` collisions, `%+.1f%%`–`%+.1f%%`), because the `$20K` negotiation cost exceeds expected CapEx savings when `p` is only `1–3%%`. Under an illustrative **active-outreach scenario** (assuming dedicated outreach lifts conditional negotiation success to `25%%` on average across closure-eligible sites, tilted by historical propensity), the solver selects **`%d` two-stage attempts** (`%.1f` expected closures, `%.1f` collisions, `%+.1f%%`—and `%d` of those `%d` sites, `%.1f%%`, actually closed in `2022–2025`). Meanwhile, weighting closure benefits by *relative* propensity strictly outperforms hard threshold cutoffs, capturing **%.1f%%** of the closure upside (**%.1f** collisions, **%+.1f%%**, 95%% CI **[%+.1f, %+.1f]**) at the **`%.1f`th propensity percentile** (vs. `%.1f`th unconstrained) with a **`%.2f%%` (`%.2fx`)** actual `2022–2025` closure rate.\n\n**What the incentive gap is worth in dollars (USDOT 2024 crash valuation):** In FRA Form 57 (`2022–2025`), public at-grade collisions averaged **`%.4f` fatalities** and **`%.4f` injuries** per crash (virtually identical to `2015–2021`). Using USDOT's 2024 Value of a Statistical Life (`$%.1fM`) plus a conservative non-fatal injury floor (`$%.0fK`, `0.015 x VSL`—well below USDOT's values for serious injuries—and excluding vehicle/property damage, train delay, and emergency-response costs), each average public collision carries at least **`$%.2fM`** in societal crash costs (`$%.2fM` VSL-only). At uniform severity, the **%.1f-collision gap** between propensity-weighted closures and unconstrained optimal closures represents roughly **`$%.1fM`** in avoided crash costs over just four years (`$%.1fM` VSL-only), and the **%.1f-collision gap** above easy-only closures represents **`$%.1fM`**—comparable to the entire `$100M` 25-year lifecycle budget.\n\n**Speed-adjusted valuation & optimizing for lives saved:** Collision severity is not uniform: across `2015–2021` Form 57 outcomes grouped by Form 71 **timetable speed** (known in advance), crash costs climb **%dx** from `<25 mph` (`$%.2fM`) to `50+ mph` (`$%.2fM`). Because unconstrained closures skew onto faster corridors (**`%.1f mph`** mean timetable speed vs. **`%.1f mph`** for propensity-weighted closures), uniform severity actually *understates* the 4-year incentive gap: speed-adjusted avoided crash costs reach **`$%.1fM` (joint 95%% CI `[$%.1fM, $%.1fM]`** across crossing sampling, CMF draws, and speed-band severity) above propensity-weighted closures—roughly **`$%dK` (`[$%dK, $%dK]`) per incremental hard closure** across `%d` closures, versus the `$100,000` federal Section 130 incentive cap (`23 U.S.C. § 130(i)`)—and **`$%.1fM` (joint 95%% CI `[$%.1fM, $%.1fM]`)** above easy-only closures. Optimizing the `$100M` MIP directly for **avoided crash dollars** rather than unweighted collision counts is largely robust to the objective: it retains **`%.1f%%`** crossing overlap while shifting capital slightly toward faster corridors (**`%.1f mph`** vs. **`%.1f mph`** mean speed), avoiding **`$%.1fM`** in held-out `2022–2025` crash costs vs. **`$%.1fM`** for the collision-count MIP (**`%+.1f%%`**, joint 95%% CI **`[$%+.1fM, $%+.1fM]`**, spanning zero) and **`$%.1fM`** for hazard-ranked device upgrades (**`%+.1f%%`**, joint 95%% CI **`[%+.1f%%, %+.1f%%]`**).\n",
+  "**Two-stage decision model (attempt closure → fall back to device upgrade):** An agency pays a negotiation/study cost (`$20K`) and falls back to installing an engineering warning device if closure fails rather than walking away at `$0` (`expected cost = $20K + p*closure + (1-p)*device`, `expected benefit = p*closure + (1-p)*device`, with directed alternate-crossing guards enforced across closure attempts). Under status-quo 4-year rates (`%.2f%%` pre-2022 rate, or `%.2f%%` half-rate sensitivity), the solver selects **`%d`–`%d` closure attempts** (`%.1f`–`%.1f` collisions, `%+.1f%%`–`%+.1f%%`). Under an illustrative **active-outreach scenario** (`25%%` mean conditional success across closure-eligible sites, tilted by historical propensity), it selects **`%d` attempts** (`%.1f` expected closures, `%.1f` collisions, `%+.1f%%`—and `%d` of those `%d` sites, `%.1f%%`, actually closed in `2022–2025`).\n\n**Severity-weighted MIP robustness check:** Optimizing the `$100M` MIP directly for **avoided USDOT crash dollars** retains **`%.1f%%`** crossing overlap while shifting capital slightly onto faster corridors (**`%.1f mph`** vs. **`%.1f mph`** mean speed), avoiding **`$%.1fM`** in held-out `2022–2025` crash costs vs. **`$%.1fM`** for the collision-count MIP (**`%+.1f%%`**, joint 95%% CI **`[$%+.1fM, $%+.1fM]`**, spanning zero) and **`$%.1fM`** for hazard-ranked device upgrades (**`%+.1f%%`**, joint 95%% CI **`[%+.1f%%, %+.1f%%]`**).\n",
   cf$pre22_4yr_close_rate_pct, cf$half_pre22_4yr_close_rate_pct,
   ts_half$closures, ts_pre$closures, ts_half$bt_net, ts_pre$bt_net, ts_half$gain_vs_haz_pct, ts_pre$gain_vs_haz_pct,
   ts_act$closures, ts_act$expected_closures, ts_act$bt_net, ts_act$gain_vs_haz_pct,
   ts_act$real_2022_2025_closed, ts_act$closures, ts_act$real_2022_2025_close_rate_pct,
-  cf_gap$share_captured_by_prop_weighted_pct, w_rel$bt_net, w_rel$gain_vs_haz_pct, w_rel$boot_lo, w_rel$boot_hi,
-  w_rel$mean_feas_percentile, u0$mean_feas_percentile, w_rel$real_2022_2025_close_rate_pct, w_rel$real_close_lift_vs_elig,
-  cf_val$by_period$`2022-2025`$mean_killed, cf_val$by_period$`2022-2025`$mean_injured,
-  cf_val$usdot_vsl_2024_m, 1000 * cf_val$usdot_injury_floor_m,
-  cf_val$cost_per_collision_m, cf_val$cost_per_collision_vsl_only_m,
-  cf_gap$gap_uncon_vs_prop_weighted, cf_gap$gap_uncon_vs_prop_weighted_usd_m, cf_gap$gap_uncon_vs_prop_weighted_vsl_only_m,
-  cf_gap$gap_uncon_vs_easiest25, cf_gap$gap_uncon_vs_easiest25_usd_m,
-  spd_ratio, cf_spd$cost_per_collision_m[1], cf_spd$cost_per_collision_m[nrow(cf_spd)],
-  cf_gap$uncon_mean_closure_speed_mph, cf_gap$prop_weighted_mean_closure_speed_mph,
-  cf_gap$gap_uncon_vs_prop_weighted_speed_usd_m, cf_gap$gap_uncon_vs_prop_weighted_joint_ci_lo_m, cf_gap$gap_uncon_vs_prop_weighted_joint_ci_hi_m,
-  cf_gap$usd_per_hard_closure_k, cf_gap$usd_per_hard_closure_ci_lo_k, cf_gap$usd_per_hard_closure_ci_hi_k,
-  cf_gap$incremental_hard_closures,
-  cf_gap$gap_uncon_vs_easiest25_speed_usd_m, cf_gap$gap_uncon_vs_easiest25_joint_ci_lo_m, cf_gap$gap_uncon_vs_easiest25_joint_ci_hi_m,
   cf_sev$crossing_overlap_with_col_mip_pct, cf_sev$sev_mip_mean_speed_mph, cf_sev$col_mip_mean_speed_mph,
   cf_sev$bt_usd_speed_m, cf_sev$col_mip_bt_usd_speed_m, cf_sev$usd_gain_vs_col_mip_pct,
   cf_sev$usd_gain_vs_col_joint_lo_m, cf_sev$usd_gain_vs_col_joint_hi_m,
@@ -375,7 +429,7 @@ cat(sprintf(
 ))
 ```
 
-### Closure-propensity drivers, held-out quintiles & timetable-speed severity bands
+#### Top historical closure-propensity drivers (`2015–2021`)
 
 ```{r}
 cf_or |> head(8) |> transmute(
@@ -385,6 +439,8 @@ cf_or |> head(8) |> transmute(
   `Std. Effect` = sprintf("%+.2f", std_effect)
 ) |> knitr::kable(align = c("l", "l", "r", "r"))
 ```
+
+#### Held-out closure rates by propensity quintile (`2022–2025`, eligible pool)
 
 ```{r}
 cf_q_elig |> transmute(
@@ -397,6 +453,8 @@ cf_q_elig |> transmute(
 ) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r"))
 ```
 
+#### Form 71 timetable-speed severity bands (`2015–2021` Form 57, USDOT 2024)
+
 ```{r}
 cf_spd |> transmute(
   `Form 71 Timetable Speed Band` = speed_band,
@@ -407,64 +465,9 @@ cf_spd |> transmute(
 ) |> knitr::kable(align = c("l", "r", "r", "r", "r"))
 ```
 
-## Long-horizon durability (`2016–2025`)
+### Budget frontier (`$5M–$500M`)
 
-Because crossing upgrades are 25-year assets, we also test **horizon decay**: fit the model once on
-`2009–2015` (using the `2008-12-31` snapshot), allocate **`$100M` once on `2015-12-31`**, and track
-realized net collisions prevented year-by-year from Year 1 (`2016`) through Year 10 (`2025`,
-**`r format(long10$inc_test, big.mark = ",")` actual collisions**).
-
-```{r}
-#| label: fig-long10
-#| fig-cap: "10-year long-horizon backtest: cumulative CMF-weighted actual collisions prevented (2016-2025, net of diverted traffic) from a single $100M allocation chosen on 2015-12-31."
-yr10_long <- bind_rows(
-  yr10 |> transmute(year, Policy = "Exact MIP (upgrades + closures)", cum = cum_mip),
-  yr10 |> transmute(year, Policy = "Exact MIP (engineering upgrades only)", cum = cum_noc),
-  yr10 |> transmute(year, Policy = "Hazard-ranked device upgrades", cum = cum_sec130),
-  yr10 |> transmute(year, Policy = "Exposure-only gates", cum = cum_exp)
-) |> mutate(Policy = factor(Policy, levels = c(
-  "Exact MIP (upgrades + closures)", "Exact MIP (engineering upgrades only)",
-  "Hazard-ranked device upgrades", "Exposure-only gates"
-)))
-ggplot(yr10_long, aes(year, cum, colour = Policy)) +
-  geom_line(linewidth = 1.15) + geom_point(size = 2.1) +
-  scale_x_continuous(breaks = 2016:2025) +
-  scale_colour_manual(values = c("#1d4ed8", "#0f766e", "#d97706", "#64748b")) +
-  labs(x = "Calendar year (Years 1-10 after 2015-12-31 allocation)",
-       y = "Cumulative actual collisions prevented (net of diversion)", colour = NULL) +
-  theme_minimal() + theme(legend.position = "top") + guides(colour = guide_legend(ncol = 2))
-```
-
-```{r}
-#| results: asis
-cat(sprintf(
-  "Over **10 full years**, the single `2015-12-31` portfolio shows **no horizon decay**: `%+.1f%%` in Year 1 (`2016`), `%+.1f%%` through Year 5 (`2020`), and **%+.1f%%** through Year 10 (`2025`: **%.1f net** [`%.1f` gross minus `%.1f` spillover] vs. **%.1f** for hazard-ranked device upgrades; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing bootstrap 95%% CI **[%+.1f, %+.1f]**; engineering-only MIP **%+.1f%%**, 95%% CI **[%+.1f, %+.1f]**; exposure-only gates `%.1f`). Because real-world active-warning upgrades occurred more frequently at MIP-selected crossings (`%.1f%%` vs. `%.1f%%` for hazard-ranked picks)—lowering their subsequent observed crash counts—the realized 10-year `%+.1f%%` gain is **likely conservative**.\n",
-  yr10$cum_gain_mip_pct[yr10$year == 2016],
-  yr10$cum_gain_mip_pct[yr10$year == 2020],
-  long10$gain_mip_pct, long10$cum_mip, long10$cum_mip_gross, long10$cum_spillover, long10$cum_sec130,
-  long10$cmf_gain_mip_pct_p05, long10$cmf_gain_mip_pct_p95,
-  long10$boot_diff_mip_lo, long10$boot_diff_mip_hi,
-  long10$gain_noc_pct, long10$boot_diff_noc_lo, long10$boot_diff_noc_hi,
-  long10$cum_exp,
-  100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
-  100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1),
-  long10$gain_mip_pct
-))
-```
-
-## Budget frontier (`2022–2025` backtest & `$5M–$500M` scale)
-
-Every policy below selects its **fixed portfolio on `2021-12-31`** using only `2014–2021` data, and
-is scored on actual `2022–2025` collisions (**net of collisions added at alternate crossings** for
-closures). Shaded bands show fixed-portfolio 5th–95th percentile uncertainty across
-**`r stab$mc_draws`** paired Triangular CMF draws (no re-optimization "optimizer's curse").
-
-For scale, federal funding under the Infrastructure Investment and Jobs Act (IIJA, FY2022–FY2026
-authorization; figures may change under future surface transportation reauthorization) provides
-roughly `$245M/yr` through FHWA's Section 130 program and roughly `$600M/yr` through FRA's Railroad
-Crossing Elimination grant program. Because our budgets include 25-year discounted O&M, a `$100M`
-lifecycle budget represents roughly `$60M–$75M` in upfront CapEx—about one quarter of a year's
-national Section 130 funding, or a multi-year state/corridor program.
+Every policy below selects its **fixed portfolio on `2021-12-31`** using only `2014–2021` data, and is scored on actual `2022–2025` collisions (**net of collisions added at alternate crossings** for closures). Shaded bands show fixed-portfolio 5th–95th percentile uncertainty across **`r stab$mc_draws`** paired Triangular CMF draws (no re-optimization "optimizer's curse"). Because our budgets include 25-year discounted O&M, a `$100M` lifecycle budget represents roughly `$60M–$75M` in upfront CapEx—about one quarter of a year's national Section 130 funding, or a multi-year state/corridor program.
 
 ```{r}
 #| label: fig-frontier
@@ -496,10 +499,9 @@ ggplot(bt_long, aes(budget_m, mid, colour = Policy, fill = Policy)) +
 #| results: asis
 marg_mip <- diff(c(0, frontier$bt_mip)) / diff(c(0, frontier$budget_m))
 f25 <- frontier[frontier$budget_m == 25, ]
-f500 <- frontier[frontier$budget_m == 500, ]
 c500 <- mix$crossings[mix$budget_m == 500 & mix$treatment == "closure"]
 cat(sprintf(
-  "At **`$%dM`** (`2022–2025` backtest), the full HiGHS MIP nets **%.1f collisions prevented** (net of collisions added at alternate crossings) across **%s crossings** versus **%.1f** for hazard-ranked device upgrades (**%+.1f%%**; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing bootstrap 95%% CI **[%+.1f, %+.1f]**) and **%.1f** for exposure-only gates (%.1fx). Modeled 25-year PV showed a wider `%+.1f%%` margin (`%.1f` vs. `%.1f`), confirming that in-sample optimization inflates apparent gains by roughly %.0f percentage points relative to an out-of-sample backtest.\n\n**Small-budget noise & diminishing marginal returns:** Notice that the engineering-only MIP *trails* hazard-ranked device upgrades at `$25M` (`%+.1f%%`, 95%% CI **[%+.1f, %+.1f]**)—a textbook small-budget optimizer's curse where the solver concentrates bets on a few high-predicted crossings whose realizations regress, while the hazard ranking spreads risk more conservatively. Marginal returns fall sharply with scale: the first `$5M` prevents **%.1f** `2022–2025` collisions per `$1M`, dropping to **%.1f** per incremental `$1M` between `$50M` and `$100M`, and falling below **1.0 collision per additional `$1M`** beyond `$200M` (`%.2f` from `$200M` to `$350M`, `%.2f` from `$350M` to `$500M`). Closure counts also sit well within real-world execution pace: historical FRA Form 71 snapshots record `13,565` actual public at-grade closures across `2010–2021` (~`1,130/yr`, including `7,060` across `2016–2021`), so `%s` closures at `$100M` and `%s` at `$500M` align with what states and railroads already accomplish over multi-year programs.\n",
+  "At **`$%dM`** (`2022–2025` backtest), the full HiGHS MIP nets **%.1f collisions prevented** across **%s crossings** versus **%.1f** for hazard-ranked device upgrades (**%+.1f%%**; paired CMF p05–p95 **%+.1f%% to %+.1f%%**; crossing bootstrap 95%% CI **[%+.1f, %+.1f]**) and **%.1f** for exposure-only gates (%.1fx). Modeled 25-year PV showed a wider `%+.1f%%` margin (`%.1f` vs. `%.1f`), confirming that in-sample optimization inflates apparent gains by roughly %.0f percentage points relative to an out-of-sample backtest.\n\n**Small-budget noise & diminishing returns:** The engineering-only MIP *trails* hazard-ranked upgrades at `$25M` (`%+.1f%%`, 95%% CI **[%+.1f, %+.1f]**)—a textbook small-budget optimizer's curse where concentrated bets regress while hazard ranking spreads risk more conservatively. Marginal returns fall from **%.1f** `2022–2025` collisions per `$1M` at `$5M`, to **%.1f** between `$50M` and `$100M`, and below **1.0 collision per additional `$1M`** beyond `$200M` (`%.2f` from `$200M` to `$350M`, `%.2f` from `$350M` to `$500M`). Historical FRA Form 71 snapshots record `13,565` actual public at-grade closures across `2010–2021` (~`1,130/yr`), so `%s` closures at `$100M` and `%s` at `$500M` sit well within national pace.\n",
   stab$budget_m, stab$bt_mip_point, format(stab$headline_crossings, big.mark = ","),
   stab$bt_sec130_point, h$bt_mip_gain_vs_sec130_pct,
   stab$bt_gain_pct_p05, stab$bt_gain_pct_p95,
@@ -535,7 +537,7 @@ frontier |> mutate(
 
 *(Small-budget percentages at `$5M` and `$10M` rest on small collision counts and carry wide crossing-bootstrap intervals; `"BT MIP (net)"` is net of collisions added at alternate crossings; `"Marginal / $1M"` is incremental `2022–2025` collisions prevented per additional `$1M` from the previous budget step.)*
 
-## Upgrade mix across budgets
+#### Upgrade mix across budgets & `r paste0("$", stab$budget_m, "M")` stability
 
 ```{r}
 #| label: fig-mix
@@ -557,8 +559,6 @@ ggplot(mix_p, aes(budget_m, share, fill = label)) +
   theme_minimal() + theme(legend.position = "bottom") + guides(fill = guide_legend(ncol = 2))
 ```
 
-### $`r stab$budget_m`M portfolio breakdown by intervention type
-
 ```{r}
 mix |> filter(budget_m == stab$budget_m) |> arrange(desc(spend_m)) |> transmute(
   `Intervention type` = label,
@@ -570,31 +570,12 @@ mix |> filter(budget_m == stab$budget_m) |> arrange(desc(spend_m)) |> transmute(
 ) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r"))
 ```
 
-## Stability & uncertainty summary ($`r stab$budget_m`M)
+- **Fixed-portfolio CMF uncertainty (`r stab$mc_draws` draws):** median **`r stab$fixed_pv_p50`** discounted 25-year collisions prevented (`p05–p95`: **`r stab$fixed_pv_p05`–`r stab$fixed_pv_p95`**, point estimate `r stab$fixed_pv_point`); paired 25-year PV gain over hazard-ranked upgrades median **`r sprintf("%+.1f", stab$paired_pv_gain_p50)`** (`p05–p95`: **`r sprintf("%+.1f", stab$paired_pv_gain_p05)`** to **`r sprintf("%+.1f", stab$paired_pv_gain_p95)`**; without closures: **`r sprintf("%+.1f", stab$paired_noc_pv_gain_p50)`**, `p05–p95` **`r sprintf("%+.1f", stab$paired_noc_pv_gain_p05)`** to **`r sprintf("%+.1f", stab$paired_noc_pv_gain_p95)`**).
+- **Selection & discount-rate stability:** **`r stab$selected_ge90pct_share`%** of selected crossings (`r format(stab$selected_ge90pct, big.mark = ",")` of `r format(stab$headline_crossings, big.mark = ",")`, holding **`r stab$budget_share_ge90pct`%** of budget) appear in at least 90% of CMF draws (`r format(stab$exact_treatment_ge90pct, big.mark = ",")` with the exact same upgrade); **`r ds$crossing_overlap_pct`%** overlap between 3% and 7% OMB A-94 discount rates.
 
-- **Fixed-portfolio outcome under CMF uncertainty (zero optimizer's curse):** holding the $`r stab$budget_m`M
-  MIP portfolio fixed across `r stab$mc_draws` Triangular CMF draws gives median **`r stab$fixed_pv_p50`**
-  discounted 25-year collisions prevented (`p05–p95`: **`r stab$fixed_pv_p05`–`r stab$fixed_pv_p95`**,
-  centered cleanly on the point estimate `r stab$fixed_pv_point`).
-- **Paired 25-year PV gain over hazard-ranked device upgrades (same `r stab$mc_draws` draws):** median
-  **`r sprintf("%+.1f", stab$paired_pv_gain_p50)`** collisions (`p05–p95`:
-  **`r sprintf("%+.1f", stab$paired_pv_gain_p05)`** to **`r sprintf("%+.1f", stab$paired_pv_gain_p95)`**);
-  without closures, median **`r sprintf("%+.1f", stab$paired_noc_pv_gain_p50)`** (`p05–p95`:
-  **`r sprintf("%+.1f", stab$paired_noc_pv_gain_p05)`** to **`r sprintf("%+.1f", stab$paired_noc_pv_gain_p95)`**).
-- **Selection stability (re-optimizing across the `r stab$mc_draws` CMF draws):**
-  **`r stab$selected_ge90pct_share`%** of selected crossings
-  (`r format(stab$selected_ge90pct, big.mark = ",")` of `r format(stab$headline_crossings, big.mark = ",")`),
-  holding **`r stab$budget_share_ge90pct`%** of the budget, are chosen in **at least 90% of CMF
-  scenarios** (`r format(stab$exact_treatment_ge90pct, big.mark = ",")` with the exact same upgrade).
-- **Discount-rate sensitivity (3% vs. 7% OMB A-94):** **`r ds$crossing_overlap_pct`%** crossing
-  overlap between 3% and 7% discount rates.
+### Calibration, CMFs & aggregates
 
-## Calibration & Empirical Bayes confirmation
-
-Multiplying expected collisions $\hat{\lambda}_i$ by $(1 - \text{CMF}_k)$ requires calibrated
-absolute rates, not just good ranking. Following the **Highway Safety Manual (HSM)**, we shrink
-each crossing's Stage 4 negative binomial prior $\hat{\lambda}_{i,\text{NB}}$ toward its own
-`2015–2021` collision history using $\hat{\theta}$ = `r round(m$calibration$nb_theta, 2)`:
+Multiplying expected collisions $\hat{\lambda}_i$ by $(1 - \text{CMF}_k)$ requires calibrated absolute rates, not just good ranking. Following the **Highway Safety Manual (HSM)**, we shrink each crossing's Stage 4 negative binomial prior $\hat{\lambda}_{i,\text{NB}}$ toward its own `2015–2021` collision history using $\hat{\theta}$ = `r round(m$calibration$nb_theta, 2)`:
 
 $$w_i = \frac{1}{1 + 7\,\hat{\lambda}_{i,\text{NB}} / \hat{\theta}}, \qquad
   \hat{\lambda}_{i,\text{EB}} = w_i\,\hat{\lambda}_{i,\text{NB}} + (1 - w_i)\,\frac{y_{i,\text{train}}}{7}$$
@@ -632,16 +613,9 @@ cal_summ <- bind_rows(
 knitr::kable(cal_summ)
 ```
 
-Overall calibration sits near `r sprintf("%.2f", m$calibration$eb_nb$ratio)` because `2022–2025`
-averaged more collisions per year than `2015–2021` (which included the 2020 dip in highway traffic).
-Crucially, HSM Empirical Bayes nails top-1% calibration (`r sprintf("%.3f", m$calibration$eb_nb$top1_ratio)`,
-`r format(round(m$calibration$eb_nb$top1_pred), big.mark = ",")` predicted vs.
-`r format(m$calibration$eb_nb$top1_obs, big.mark = ",")` observed) where capital concentrates,
-outperforming raw NB (`r m$calibration$nb$poisson_deviance`) and XGBoost
-(`r m$calibration$xgb$poisson_deviance`) on held-out deviance (`r m$calibration$eb_nb$poisson_deviance`)
-and top-10% capture (`r m$calibration$eb_nb$capture$top10`%).
+Overall calibration sits near `r sprintf("%.2f", m$calibration$eb_nb$ratio)` because `2022–2025` averaged more collisions per year than `2015–2021` (which included the 2020 dip in highway traffic). Crucially, HSM Empirical Bayes nails top-1% calibration (`r sprintf("%.3f", m$calibration$eb_nb$top1_ratio)`, `r format(round(m$calibration$eb_nb$top1_pred), big.mark = ",")` predicted vs. `r format(m$calibration$eb_nb$top1_obs, big.mark = ",")` observed) where capital concentrates, outperforming raw NB (`r m$calibration$nb$poisson_deviance`) and XGBoost (`r m$calibration$xgb$poisson_deviance`) on held-out deviance (`r m$calibration$eb_nb$poisson_deviance`) and top-10% capture (`r m$calibration$eb_nb$capture$top10`%).
 
-## Treatments, published FHWA CMFs & lifecycle costs
+#### Treatments, published FHWA CMFs & 25-year lifecycle costs
 
 ```{r}
 tr_tab |> transmute(
@@ -655,9 +629,7 @@ tr_tab |> transmute(
 ) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r", "r"))
 ```
 
-## Aggregate allocation at $`r stab$budget_m`M (no site-level hit list)
-
-### By existing warning device
+#### Aggregate `r paste0("$", stab$budget_m, "M")` allocation (no site-level hit list)
 
 ```{r}
 dev_tab |> transmute(
@@ -669,8 +641,6 @@ dev_tab |> transmute(
 ) |> knitr::kable(align = c("l", "r", "r", "r", "r"))
 ```
 
-### Top 15 states (unconstrained national pool)
-
 ```{r}
 st_tab |> transmute(
   State = state,
@@ -680,32 +650,16 @@ st_tab |> transmute(
 ) |> knitr::kable(align = c("l", "r", "r", "r"))
 ```
 
-## Limits & next steps
+:::
 
-- **Unpriced community and emergency-access costs:** geometric proximity (`<= 0.5` miles) does not
-  price resident detour travel time, agricultural or freight access, or emergency-response routing
-  ("rail islands" when a stopped train blocks an alternate crossing). Closures require local
-  community and government agreement that the optimizer cannot assume.
-- **CMFs and site costs:** published CMFs come from specific studies and may not transfer cleanly
-  to every site; real construction costs vary widely with terrain, circuitry, utilities, and
-  right-of-way.
-- **Traffic-diversion approximations:** diverted traffic is assigned to the nearest open public
-  crossing using straight-line distance rather than road-network shortest paths; the elasticity
-  stress test (`0.25` to `1.00`) bounds the sensitivity to spillover magnitude.
-- **Federal apportionment:** Section 130 funds are apportioned by state rather than in one
-  unconstrained national pool; per-state budget constraints can be added directly to the MIP.
-- **Natural next steps (not modeled here):**
-  - **Railroad-share vs. public-share benefit split:** decomposing high-speed closure value into
-    public societal safety benefits versus direct railroad savings—equipment and track damage (from
-    FRA Form 57 damage fields), present value of avoided active-warning-device O&M, reduced train
-    delay, and lower liability exposure—to quantify where railroads would rationally fund closure
-    incentives above the statutory matching share as a shared corridor investment.
-  - **Monetary incentive cost curves:** extending the historical closure-propensity model above with
-    site-specific community incentive budgets (e.g., how closure probability responds to `$50K`–`$250K`
-    municipal incentive payments) to price the optimal incentive per prevented collision.
-  - **Grade separation & stopping rules:** add bridges/underpasses (`$10M–$50M+`, zero collision
-    risk and zero traffic diversion—typically justified by highway delay and emergency access as
-    well as safety, and the main focus of FRA's Crossing Elimination grants) and formal
-    marginal-return stopping rules for capital planning.
-- **Model output only:** aggregate results illustrate portfolio methodology and are not site-level
-  engineering recommendations.
+<details class="evidence">
+<summary>Limits, assumptions, responsible-use notes & model provenance</summary>
+
+- **Baseline & responsible-use notes:** Real-world federal Section 130 and state programs fund both warning-device upgrades and closures; we label our gate-only comparator **hazard-ranked device upgrades** (a USDOT-style hazard index restricted to gates) so the comparison stays apples-to-apples. Only aggregate model outputs are published here, never site-level engineering recommendations.
+- **Unpriced community and emergency-access costs:** geometric proximity (`<= 0.5` miles) does not price resident detour travel time, agricultural or freight access, or emergency-response routing ("rail islands" when a stopped train blocks an alternate crossing). Closures require local community and government agreement that the optimizer cannot assume.
+- **CMFs and site costs:** published CMFs come from specific studies and may not transfer cleanly to every site; real construction costs vary widely with terrain, circuitry, utilities, and right-of-way.
+- **Traffic-diversion approximations:** diverted traffic is assigned to the nearest open public crossing using straight-line distance rather than road-network shortest paths; the elasticity stress test (`0.25` to `1.00`) bounds sensitivity to spillover magnitude.
+- **Federal apportionment & grade separation:** Section 130 funds are apportioned by state rather than in one unconstrained national pool (per-state constraints can be added directly to the MIP). Grade separation (`$10M–$50M+` overpasses/underpasses, justified by highway delay and emergency access as well as safety) and formal incentive cost curves (`$50K–$250K` municipal payment elasticities) are natural next extensions.
+- **Model runs & scope (`2021-12-31`, data as of `r format(as.Date(run_alloc$data_as_of[1]), "%b %d, %Y")`):** `mckp_eb_v1` (`run_id =` `r run_alloc$run_id[1]`, from Stage 4 `run_id =` `r m$source_crossing_run_id`), `rolling_backtest_v1` (`run_id =` `r run_roll$run_id[1]`, 10 point-in-time Form 71 snapshots across 5 origins `2002–2021`), and `closure_feasibility_v1` (`run_id =` `r run_feas$run_id[1]`, fit `2015–2021`, validated `2022–2025`). Scope: `r format(m$n_crossings, big.mark = ",")` open public at-grade crossings, `r format(dv$grade_sep_alternates_available, big.mark = ",")` grade-separated alternates, `r format(m$n_options, big.mark = ",")` eligible crossing-treatment options, `r format(m$closure_eligible_crossings, big.mark = ",")` net-positive closure candidates, and `r format(m$orphan_closure_pairs, big.mark = ",")` directed closure-guard pairs.
+
+</details>
