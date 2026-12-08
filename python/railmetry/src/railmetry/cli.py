@@ -2,7 +2,7 @@ import argparse
 import logging
 import sys
 
-from railmetry import allocator, check_sources, crossings, db, linkage, sections, trackmatch
+from railmetry import allocator, check_sources, crossings, db, feasibility, linkage, sections, trackmatch
 from railmetry.sources import DEFAULT, REGISTRY
 from railmetry.sources.base import NotReady
 
@@ -39,6 +39,7 @@ def main(argv=None) -> None:
     sub.add_parser("run-allocator", help="run crossing safety capital allocator (HiGHS MIP + EB + MC stability)")
     rb = sub.add_parser("run-rolling-backtest", help="run 16-yr multi-origin and 10-yr allocator backtests")
     rb.add_argument("--manifest", required=True, help="manifest.json written by r/railmetry/scripts/fit_rolling_origins.R")
+    sub.add_parser("run-feasibility", help="fit leak-free closure feasibility model and Pareto trade-off curve")
     sub.add_parser("status", help="show last refresh per source")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -167,6 +168,21 @@ def main(argv=None) -> None:
             print(f"  CUMULATIVE 10-YR | MIP={l10['cum_mip']:.1f} (gross={l10['cum_mip_gross']:.1f}, spill=-{l10['cum_spillover']:.1f}, {l10['gain_mip_pct']:+.1f}%, boot [{l10['boot_diff_mip_lo']:+.1f},{l10['boot_diff_mip_hi']:+.1f}]) "
                   f"| NoClose={l10['cum_noc']:.1f} ({l10['gain_noc_pct']:+.1f}%, boot [{l10['boot_diff_noc_lo']:+.1f},{l10['boot_diff_noc_hi']:+.1f}]) | HazRank={l10['cum_sec130']:.1f} | Exp={l10['cum_exp']:.1f}")
             print(f"  2015 closure picks by 2025: {l10['closure_picks_closed_later']}/{l10['closure_picks_n']} closed ({l10['closure_pick_close_rate_pct']:.2f}% vs {l10['nonpick_elig_close_rate_pct']:.2f}% non-picked eligible = {l10['closure_rate_lift']:.2f}x lift; MIP true upgrades={l10['real_upgraded_later']} vs HazRank={l10['sec130_real_upgraded_later']})")
+        elif a.cmd == "run-feasibility":
+            db.migrate(conn)
+            s = feasibility.run_closure_feasibility(conn)
+            print(f"Persisted closure_feasibility_v1 run_id={s['run_id']} "
+                  f"(AUC train={s['auc_train']:.3f}, test_all={s['auc_test_all']:.3f}, test_elig={s['auc_test_eligible']:.3f})")
+            print("\n=== Top Closure-Likelihood Drivers (Odds Ratios, 2015-2021) ===")
+            for r in s["odds_ratios"][:10]:
+                print(f"  {r['label']:42s} | OR={r['odds_ratio']:6.3f} | std={r['std_effect']:+.3f}")
+            print("\n=== Held-Out 2022-2025 Closure Rate by Feasibility Quintile (Eligible Pool) ===")
+            for q in s["quintiles_eligible"]:
+                print(f"  {q['label']:14s} | n={q['n']:5d} | closed={q['closed_actual']:3d} ({q['obs_rate_pct']:5.2f}%, {q['lift_vs_avg']:.2f}x avg)")
+            print(f"\n=== Safety vs. Feasibility Pareto Curve ($100M, HazRank={s['bt_haz_baseline']:.1f}) ===")
+            for p in [*s["pareto_curve"], *s["weighted_models"]]:
+                print(f"  {p['label']:52s} | cl={p['closures']:3d} | BT={p['bt_net']:5.1f} ({p['gain_vs_haz_pct']:+5.1f}%, CI [{p['boot_lo']:+5.1f},{p['boot_hi']:+5.1f}]) "
+                      f"| mean_pct={p['mean_feas_percentile']:5.1f} | real_22_25_cl={p['real_2022_2025_closed']:2d} ({p['real_2022_2025_close_rate_pct']:4.2f}%, {p['real_close_lift_vs_elig']:.2f}x)")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")

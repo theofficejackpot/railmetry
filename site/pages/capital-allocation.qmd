@@ -17,12 +17,18 @@ run_roll <- DBI::dbGetQuery(con, "
   FROM mart.model_run
   WHERE model_family = 'crossing_allocator' AND variant = 'rolling_backtest_v1'
   ORDER BY run_id DESC LIMIT 1")
+run_feas <- DBI::dbGetQuery(con, "
+  SELECT run_id, data_as_of, metrics::text AS metrics
+  FROM mart.model_run
+  WHERE model_family = 'crossing_allocator' AND variant = 'closure_feasibility_v1'
+  ORDER BY run_id DESC LIMIT 1")
 DBI::dbDisconnect(con)
 
-have_runs <- nrow(run_alloc) > 0L && nrow(run_roll) > 0L
+have_runs <- nrow(run_alloc) > 0L && nrow(run_roll) > 0L && nrow(run_feas) > 0L
 if (have_runs) {
   m <- fromJSON(run_alloc$metrics[1])
   rb <- fromJSON(run_roll$metrics[1])
+  cf <- fromJSON(run_feas$metrics[1])
   frontier <- as.data.frame(m$frontier)
   mix <- as.data.frame(m$treatment_mix)
   st_tab <- as.data.frame(m$state_summary)
@@ -39,13 +45,19 @@ if (have_runs) {
   v09 <- pooled$origin_2009_to_2021
   long10 <- rb$long_10yr
   yr10 <- as.data.frame(long10$yearly)
+  cf_or <- as.data.frame(cf$odds_ratios)
+  cf_q_elig <- as.data.frame(cf$quintiles_eligible)
+  cf_pareto <- as.data.frame(cf$pareto_curve)
+  cf_wt <- as.data.frame(cf$weighted_models)
+  cf_pp <- as.data.frame(cf$public_vs_private)
+  cf_gap <- cf$policy_gap
 }
 ```
 
 ```{r}
 #| results: asis
 #| eval: !expr "!have_runs"
-cat("**Allocator runs not available yet.** Run `run_crossing_models.R`, `railmetry run-allocator`, and `railmetry run-rolling-backtest`, then render again.\n")
+cat("**Allocator runs not available yet.** Run `run_crossing_models.R`, `railmetry run-allocator`, `railmetry run-rolling-backtest`, and `railmetry run-feasibility`, then render again.\n")
 knitr::knit_exit()
 ```
 
@@ -69,9 +81,11 @@ CMFs come from published studies and may not transfer to every site; only aggreg
 are published here, not site-level engineering recommendations.
 
 - **Runs:** `mckp_eb_v1` (`run_id =` `r run_alloc$run_id[1]`, allocated as of `2021-12-31` from
-  Stage 4 `run_id =` `r m$source_crossing_run_id`) and `rolling_backtest_v1` (`run_id =`
+  Stage 4 `run_id =` `r m$source_crossing_run_id`), `rolling_backtest_v1` (`run_id =`
   `r run_roll$run_id[1]`, 10 point-in-time Form 71 snapshots across 5 origins from `2002-12-31` to
-  `2021-12-31`), inventory as of **`r format(as.Date(run_alloc$data_as_of[1]), "%b %d, %Y")`**.
+  `2021-12-31`), and `closure_feasibility_v1` (`run_id =` `r run_feas$run_id[1]`, leak-free
+  closure-likelihood model fit on `2015–2021` and validated on `2022–2025`), inventory as of
+  **`r format(as.Date(run_alloc$data_as_of[1]), "%b %d, %Y")`**.
 - **Scope (`2021-12-31`):** **`r format(m$n_crossings, big.mark = ",")`** open public at-grade
   crossings, **`r format(dv$grade_sep_alternates_available, big.mark = ",")`** open public
   grade-separated crossings (`RR Over`/`RR Under`) as zero-spillover diversion alternates,
@@ -224,6 +238,123 @@ cat(sprintf(
   long10$real_upgraded_later, long10$mip_crossings, 100 * long10$real_upgraded_later / max(long10$mip_crossings, 1),
   long10$sec130_real_upgraded_later, long10$sec130_crossings, 100 * long10$sec130_real_upgraded_later / max(long10$sec130_crossings, 1)
 ))
+```
+
+## Modeling closure feasibility & the policy incentive gap
+
+Because FRA's revision history records every actual closure, we can model **closure feasibility**
+directly instead of treating every low-AADT crossing as equally closable. We fit an L2-regularized
+logistic regression strictly on `2014-12-31` open public at-grade crossings predicting actual
+closure by `2021-12-31` (`r format(cf$closed_train, big.mark = ",")` closures across
+`r format(cf$n_train, big.mark = ",")` geocoded crossings, `r sprintf("%.2f%%", cf$train_close_rate_pct)`)
+from structural features—AADT, distance to nearest alternate (and grade-separated flag),
+trains/day, main tracks, traffic lanes, road surface, nearby intersection, warning device, and land
+use—and validate strictly out-of-sample on `2021-12-31` crossings closed by `2025-12-31`
+(`r format(cf$closed_test, big.mark = ",")` closures, `r sprintf("%.2f%%", cf$test_close_rate_pct)`).
+For context, private crossings close roughly `2–3x` faster than public crossings
+(`r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2015-2021 (7 yr)" & cf_pp$crossing_type == "Private"])`
+vs. `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2015-2021 (7 yr)" & cf_pp$crossing_type == "Public"])`
+in `2015–2021`; `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2022-2025 (4 yr)" & cf_pp$crossing_type == "Private"])`
+vs. `r sprintf("%.2f%%", cf_pp$close_rate_pct[cf_pp$window == "2022-2025 (4 yr)" & cf_pp$crossing_type == "Public"])`
+in `2022–2025`), underscoring how much harder public road closures are to negotiate.
+
+- **Held-out discrimination (`2022–2025`):** ROC AUC = **`r sprintf("%.3f", cf$auc_test_all)`**
+  across all public at-grade crossings (`r sprintf("%.3f", cf$auc_train)` train) and
+  **`r sprintf("%.3f", cf$auc_test_eligible)`** within the narrow `AADT <= 500`, alternate `<= 0.5`
+  mile eligible pool, where real-world `2022–2025` closure rates rise monotonically by
+  **`r sprintf("%.1fx", cf_q_elig$obs_rate_pct[5] / max(cf_q_elig$obs_rate_pct[1], 1e-6))`** from
+  the hardest quintile (**`r sprintf("%.2f%%", cf_q_elig$obs_rate_pct[1])`**) to the easiest quintile
+  (**`r sprintf("%.2f%%", cf_q_elig$obs_rate_pct[5])`**).
+- **Why unconstrained picks rarely close:** the strongest structural deterrents to real-world
+  closure are longer detours (`OR =` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "log_alt_dist"])`), more
+  main tracks (`OR =` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "log_tracks"])`), and higher train volume
+  (`OR =` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "log_trains"])`), whereas passive crossings
+  (`OR =` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "wd_passive"])`), nearby overpasses/underpasses
+  (`OR =` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "alt_is_grade_sep"])`), and unpaved roads
+  (`OR =` `r sprintf("%.2f", cf_or$odds_ratio[cf_or$feature == "unpaved"])`) close far more readily. Because high
+  train counts and multi-track corridors also drive collision risk, the unconstrained MIP's closures
+  average the **`r sprintf("%.1f", cf_pareto$mean_feas_percentile[nrow(cf_pareto)])`th percentile** of real-world
+  feasibility—deep inside the hardest quartile.
+
+```{r}
+#| label: fig-feasibility-pareto
+#| fig-cap: "Safety vs. closure feasibility trade-off ($100M lifecycle budget, 2022-2025 actual collisions prevented net of diverted traffic). Moving right accepts progressively harder-to-close sites; the feasibility-weighted MIP dominates simple threshold cutoffs by targeting crossings that are both risky and achievable."
+p_line <- cf_pareto |> mutate(difficulty = 100 - mean_feas_percentile)
+w_pt <- cf_wt |> filter(code == "feas_weighted_rel") |> mutate(difficulty = 100 - mean_feas_percentile)
+p_uncon <- p_line |> filter(code == "min_pct_0")
+ggplot(p_line, aes(difficulty, bt_net)) +
+  geom_hline(yintercept = cf$bt_haz_baseline, linetype = "dashed", colour = "#d97706", linewidth = 0.7) +
+  annotate("text", x = 2, y = cf$bt_haz_baseline - 4.5, hjust = 0, size = 3.1, colour = "#b45309",
+           label = sprintf("Hazard-ranked device upgrades (%.1f)", cf$bt_haz_baseline)) +
+  geom_line(colour = "#1d4ed8", linewidth = 1.15) +
+  geom_point(colour = "#1d4ed8", size = 2.8) +
+  geom_point(data = w_pt, aes(difficulty, bt_net), colour = "#0f766e", shape = 18, size = 5) +
+  annotate("segment", x = w_pt$difficulty - 1.5, xend = w_pt$difficulty - 5.5,
+           y = w_pt$bt_net + 2.5, yend = w_pt$bt_net + 9.5, colour = "#0f766e", linewidth = 0.45) +
+  annotate("text", x = w_pt$difficulty - 7.5, y = w_pt$bt_net + 14.5, hjust = 0.5, size = 3.0, colour = "#0f766e",
+           fontface = "bold",
+           label = sprintf("Feasibility-weighted MIP\n(%.1f, %+.1f%%; %.0fth pct feasibility)",
+                           w_pt$bt_net, w_pt$gain_vs_haz_pct, w_pt$mean_feas_percentile)) +
+  annotate("segment", x = p_uncon$difficulty + 2.5, xend = p_uncon$difficulty + 2.5,
+           y = w_pt$bt_net, yend = p_uncon$bt_net,
+           colour = "#dc2626", linewidth = 0.85, linetype = "dotted") +
+  annotate("text", x = p_uncon$difficulty + 4.5, y = 0.5 * (w_pt$bt_net + p_uncon$bt_net), hjust = 0,
+           size = 3.0, colour = "#b91c1c",
+           label = sprintf("Policy incentive gap:\n+%.1f collisions in\nhardest-to-close sites", cf_gap$gap_uncon_vs_feas_weighted)) +
+  scale_x_continuous(limits = c(0, 108), breaks = seq(0, 80, 20),
+                     labels = function(x) paste0(x, ifelse(x == 0, "\n(no closures)", ifelse(x == 80, "\n(hardest)", "")))) +
+  scale_y_continuous(limits = c(195, max(p_uncon$bt_net, w_pt$bt_net + 22) + 6)) +
+  labs(x = "Mean closure negotiation difficulty (100 minus feasibility percentile)",
+       y = "Actual 2022-2025 collisions prevented (net of diversion)") +
+  theme_minimal()
+```
+
+```{r}
+bind_rows(cf_pareto, cf_wt) |> transmute(
+  Policy = label,
+  Closures = closures,
+  `Mean Feas. Pct` = ifelse(closures > 0, sprintf("%.1f", mean_feas_percentile), "—"),
+  `2022-2025 Net` = sprintf("%.1f", bt_net),
+  `Gain vs. Haz. (95% CI)` = sprintf("%+.1f%% [%+.0f, %+.0f]", gain_vs_haz_pct, boot_lo, boot_hi),
+  `Real 2022-2025 Close Rate` = ifelse(closures > 0, sprintf("%.2f%% (%.2fx)", real_2022_2025_close_rate_pct, real_close_lift_vs_elig), "—")
+) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r"))
+```
+
+```{r}
+#| results: asis
+w_rel <- cf_wt[cf_wt$code == "feas_weighted_rel", ]
+w_raw <- cf_wt[cf_wt$code == "feas_weighted_raw", ]
+e25 <- cf_pareto[cf_pareto$code == "min_pct_75", ]
+u0 <- cf_pareto[cf_pareto$code == "min_pct_0", ]
+cat(sprintf(
+  "**Three practical takeaways from the trade-off curve:**\n\n1. **Easy closures alone buy almost no extra safety:** restricting closures to the easiest 25%% of candidates (`%d` closures, `%.1f`th percentile feasibility) nets **%.1f** collisions (`%+.1f%%`), virtually tied with zero closures (`%.1f`), because the easiest crossings to close are low-risk.\n2. **Weighting by relative feasibility strictly outperforms hard cutoffs:** maximizing `net benefit x relative P(closure)` selects **`%d` closures** averaging the **`%.1f`th feasibility percentile** (vs. `%.1f`th unconstrained), nets **%.1f** collisions (**%+.1f%%**, 95%% CI **[%+.1f, %+.1f]**—capturing **%.1f%%** of total closure upside), and selects sites that actually closed at **%.2f%%** (`%.2fx` the eligible baseline) in `2022–2025`.\n3. **Why incentives matter:** under the literal expected-value objective (`benefit x raw 7-yr P(closure)`), unincentivized closure probabilities are low enough that the solver chooses **`%d` closures**, explaining mathematically why agencies default to active devices. Bridging the remaining **%.1f-collision policy gap** between the feasibility-weighted portfolio (`%.1f`) and unconstrained closures (`%.1f`)—or **%.1f collisions** above easy-only closures—is exactly where targeted community closure incentives (such as railroad or state payments to municipalities) can buy measurable safety.\n",
+  e25$closures, e25$mean_feas_percentile, e25$bt_net, e25$gain_vs_haz_pct, cf_gap$no_closures_bt_net,
+  w_rel$closures, w_rel$mean_feas_percentile, u0$mean_feas_percentile,
+  w_rel$bt_net, w_rel$gain_vs_haz_pct, w_rel$boot_lo, w_rel$boot_hi,
+  cf_gap$share_captured_by_feas_weighted_pct, w_rel$real_2022_2025_close_rate_pct, w_rel$real_close_lift_vs_elig,
+  w_raw$closures, cf_gap$gap_uncon_vs_feas_weighted, w_rel$bt_net, u0$bt_net, cf_gap$gap_uncon_vs_easiest25
+))
+```
+
+### Top closure-likelihood drivers & held-out quintile validation
+
+```{r}
+cf_or |> head(8) |> transmute(
+  `Structural predictor (as of 2014-12-31)` = label,
+  `Odds Ratio (7-yr closure)` = sprintf("%.2f", odds_ratio),
+  `Std. Effect` = sprintf("%+.2f", std_effect)
+) |> knitr::kable(align = c("l", "r", "r"))
+```
+
+```{r}
+cf_q_elig |> transmute(
+  `Feasibility quintile (eligible pool)` = label,
+  Crossings = format(n, big.mark = ","),
+  `Pred. 4-yr Rate` = sprintf("%.2f%%", pred_4yr_pct),
+  `Actual 2022-2025 Closed` = closed_actual,
+  `Actual 2022-2025 Rate` = sprintf("%.2f%%", obs_rate_pct),
+  `Lift vs. Pool Avg` = sprintf("%.2fx", lift_vs_avg)
+) |> knitr::kable(align = c("l", "r", "r", "r", "r", "r"))
 ```
 
 ## Long-horizon durability (`2016–2025`)
@@ -514,10 +645,9 @@ st_tab |> transmute(
 - **Federal apportionment:** Section 130 funds are apportioned by state rather than in one
   unconstrained national pool; per-state budget constraints can be added directly to the MIP.
 - **Natural next steps (not modeled here):**
-  - **Closure feasibility modeling:** fit a closure-likelihood model from FRA's historical revision
-    archive (predicting real-world closure probability from AADT, detour distance, land use, road
-    class, and tracks) to build a feasibility-weighted objective and a safety-vs.-difficulty
-    trade-off curve showing how much safety community closure incentives could buy.
+  - **Monetary incentive cost curves:** extending the closure-feasibility model above with
+    site-specific community incentive budgets (e.g., how closure probability responds to `$50K`–`$250K`
+    municipal incentive payments) to price the optimal incentive per prevented collision.
   - **Grade separation & stopping rules:** add bridges/underpasses (`$10M–$50M+`, zero collision
     risk and zero traffic diversion—typically justified by highway delay and emergency access as
     well as safety, and the main focus of FRA's Crossing Elimination grants) and formal
