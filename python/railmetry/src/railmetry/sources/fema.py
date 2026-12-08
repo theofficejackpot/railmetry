@@ -7,6 +7,10 @@ from railmetry.sources.base import Loader
 
 URL = "https://www.fema.gov/api/open/v2/DisasterDeclarationsSummaries"
 PAGE = 10_000  # documented per-call cap
+FEMA_SELECT = (
+    "id,disasterNumber,declarationType,incidentType,declarationTitle,"
+    "state,fipsStateCode,fipsCountyCode,declarationDate,incidentBeginDate,incidentEndDate"
+)
 
 
 class FemaLoader(Loader):
@@ -24,7 +28,9 @@ class FemaLoader(Loader):
     def fetch(self, client) -> Iterator[dict]:
         skip = 0
         while True:
-            r = client.get(URL, params={"$top": PAGE, "$skip": skip, "$orderby": "id"})
+            r = client.get(URL, params={
+                "$top": PAGE, "$skip": skip, "$orderby": "id", "$select": FEMA_SELECT,
+            })
             r.raise_for_status()
             page = r.json()["DisasterDeclarationsSummaries"]
             yield from page

@@ -35,41 +35,99 @@ def match(points: Iterable[tuple], lines: Iterable[tuple], max_dist: float = MAX
 
     Returns key -> (owner_matched, distance_m, line_id, owner, division, subdivision).
     """
-    index = defaultdict(list)
+    if max_dist < 0:
+        return {}
+    cell = min(CELL, max(0.002, max_dist / 50_000.0))
+    inv_cell = 1.0 / cell
+    index: dict[tuple[int, int], list[tuple]] = defaultdict(list)
+    cos = math.cos
+    radians = math.radians
+    floor = math.floor
+    hypot = math.hypot
+    ky = 110_540.0
     for key, lat, lon, rr in points:
-        index[(math.floor(lon / CELL), math.floor(lat / CELL))].append((key, lat, lon, ALIASES.get(rr, rr)))
-    pad_y = max_dist / 110_540                 # degrees of latitude
+        kx = 111_320.0 * cos(radians(lat))
+        index[(floor(lon * inv_cell), floor(lat * inv_cell))].append(
+            (key, lat, lon, kx, ALIASES.get(rr, rr))
+        )
+    if not index:
+        return {}
+    pad_y = max_dist / ky                      # degrees of latitude
+    max_dist_sq = max_dist * max_dist
     best: dict = {}
+    index_get = index.get
     for line_id, owner, division, subdivision, coords in lines:
+        if not coords or len(coords) < 2:
+            continue
+        sub_is_none = subdivision is None
+        line_key = -1 if line_id is None else line_id
         for a, b in zip(coords, coords[1:]):
+            a0, a1 = a[0], a[1]
+            b0, b1 = b[0], b[1]
             # A degree of longitude shrinks towards the pole, so the east-west pad depends on latitude.
-            pad_x = max_dist / (111_320 * math.cos(math.radians(min(85.0, max(abs(a[1]), abs(b[1])) + pad_y))))
-            x0, x1 = math.floor((min(a[0], b[0]) - pad_x) / CELL), math.floor((max(a[0], b[0]) + pad_x) / CELL)
-            y0, y1 = math.floor((min(a[1], b[1]) - pad_y) / CELL), math.floor((max(a[1], b[1]) + pad_y) / CELL)
+            max_lat = abs(a1) if abs(a1) >= abs(b1) else abs(b1)
+            pad_x = max_dist / (111_320.0 * cos(radians(min(85.0, max_lat + pad_y))))
+            lo_x = a0 if a0 <= b0 else b0
+            hi_x = b0 if a0 <= b0 else a0
+            lo_y = a1 if a1 <= b1 else b1
+            hi_y = b1 if a1 <= b1 else a1
+            x0, x1 = floor((lo_x - pad_x) * inv_cell), floor((hi_x + pad_x) * inv_cell)
+            y0, y1 = floor((lo_y - pad_y) * inv_cell), floor((hi_y + pad_y) * inv_cell)
             for x in range(x0, x1 + 1):
                 for y in range(y0, y1 + 1):
-                    for key, lat, lon, rr in index.get((x, y), ()):
-                        d = point_segment_m(lat, lon, a, b)
-                        if d > max_dist:
+                    bucket = index_get((x, y))
+                    if not bucket:
+                        continue
+                    for key, lat, lon, kx, rr in bucket:
+                        ax, ay = (a0 - lon) * kx, (a1 - lat) * ky
+                        bx, by = (b0 - lon) * kx, (b1 - lat) * ky
+                        dx, dy = bx - ax, by - ay
+                        length = dx * dx + dy * dy
+                        if length == 0.0:
+                            px, py = ax, ay
+                        else:
+                            t = -(ax * dx + ay * dy) / length
+                            if t <= 0.0:
+                                px, py = ax, ay
+                            elif t >= 1.0:
+                                px, py = bx, by
+                            else:
+                                px, py = ax + t * dx, ay + t * dy
+                        d_sq = px * px + py * py
+                        if d_sq > max_dist_sq:
                             continue
+                        d = hypot(px, py)
                         same = owner is not None and owner == rr
                         cur = best.get(key)
-                        # Prefer the right owner, then distance, then a line that names its subdivision.
-                        rank = (not same, round(d), subdivision is None)
+                        # Prefer the right owner, then integer-metre distance, then named subdivision;
+                        # break exact ties deterministically by exact distance and line_id.
+                        rank = (not same, round(d), sub_is_none, d, line_key)
                         if cur is None or rank < cur[0]:
                             best[key] = (rank, (same, d, line_id, owner, division, subdivision))
     return {k: v[1] for k, v in best.items()}
 
 
 def run(conn: psycopg.Connection) -> int:
-    """Rebuild mart.accident_track. Raises ValueError if either input is not loaded."""
+    """Rebuild mart.accident_track. Raises NotReady if either input is not loaded."""
     points, reported = [], {}
     for key, lat, lon, rr, sub in conn.execute(
-            """SELECT payload->>'reportkey', public.try_numeric(payload->>'latitude')::float8,
-                      public.try_numeric(payload->>'longitude')::float8,
-                      coalesce(nullif(payload->>'maintenancerailroadcode',''), payload->>'reportingrailroadcode'),
-                      nullif(trim(payload->>'subdivision'), '')
-               FROM raw.fra_accidents WHERE public.try_int(payload->>'year') >= 2000"""):
+            """SELECT DISTINCT ON (reportkey)
+                      reportkey,
+                      latitude,
+                      longitude,
+                      coalesce(maint_railroad_code, railroad_code),
+                      subdivision
+               FROM clean.fra_accidents
+               WHERE year >= 2000
+                 AND nullif(btrim(reportkey), '') IS NOT NULL
+                 AND latitude IS NOT NULL AND longitude IS NOT NULL
+               ORDER BY reportkey,
+                        total_damage_usd DESC NULLS LAST,
+                        maint_railroad_code NULLS LAST,
+                        railroad_code NULLS LAST,
+                        subdivision NULLS LAST,
+                        latitude,
+                        longitude"""):
         if lat and lon and 18 < lat < 72 and -180 < lon < -60:
             points.append((key, lat, lon, rr))
             reported[key] = sub

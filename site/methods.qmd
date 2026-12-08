@@ -9,7 +9,7 @@ library(dplyr)
 con <- railmetry::rk_connect()
 counts <- DBI::dbGetQuery(con, "
   SELECT 'Rail accidents' AS \"Records\", count(*)::int AS \"Rows\" FROM clean.fra_accidents
-  UNION ALL SELECT 'Crossing incidents', count(*)::int FROM raw.fra_crossing_incidents
+  UNION ALL SELECT 'Crossing incidents', count(*)::int FROM clean.fra_crossing_incidents
   UNION ALL SELECT 'Crossings in current inventory', count(*)::int FROM clean.fra_crossing_inventory
   UNION ALL SELECT 'Crossing inventory revisions (history)', count(*)::int FROM clean.fra_crossing_history
   UNION ALL SELECT 'Point-in-time crossing snapshots', count(*)::int FROM mart.crossing_snapshots

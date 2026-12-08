@@ -41,9 +41,9 @@ if ! command -v quarto >/dev/null; then
 fi
 
 echo "== R packages used by site/ and the railmetry R package (system library)"
-Rscript -e 'install.packages(c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"), repos="https://cloud.r-project.org", Ncpus=2)'
+Rscript -e 'install.packages(c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat","jsonlite","sandwich"), repos="https://cloud.r-project.org", Ncpus=2)'
 
-Rscript -e 'need <- c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat"); miss <- setdiff(need, rownames(installed.packages())); if (length(miss)) { message("R packages failed to install: ", paste(miss, collapse=", ")); quit(status = 1) }'
+Rscript -e 'need <- c("DBI","RPostgres","dplyr","dbplyr","tidyr","ggplot2","scales","maps","knitr","rmarkdown","forecast","MASS","xgboost","testthat","jsonlite","sandwich"); miss <- setdiff(need, rownames(installed.packages())); if (length(miss)) { message("R packages failed to install: ", paste(miss, collapse=", ")); quit(status = 1) }'
 
 echo "== app user + dirs"
 id -u $APP_USER >/dev/null 2>&1 || adduser --disabled-password --gecos "" $APP_USER

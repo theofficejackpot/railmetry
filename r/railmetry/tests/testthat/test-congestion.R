@@ -91,4 +91,11 @@ test_that("forward-looking precision counts fired weeks followed by an onset wit
                          end_date = weeks[82])
   expect_equal(pt_cut$n_fired, 2L)
   expect_equal(pt_cut$precision, 1)
+
+  # Regression: right-censoring boundary (window = 4 -> follow-up extends to day + 28 + 3 days).
+  # A fired week 25 days before end_date (< 31 days) has an incomplete follow-up and MUST be excluded.
+  pt_edge <- rk_precursor(sig, weeks[61], direction = "up", quantile = 0.90, window = 4,
+                          end_date = weeks[80] + 25)
+  expect_equal(pt_edge$n_fired, 2L)
+  expect_equal(pt_edge$precision, 1)
 })

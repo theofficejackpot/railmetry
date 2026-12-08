@@ -11,6 +11,7 @@ We (1) estimate m and u on early years' ID-labelled crashes with the ID *hidden 
 """
 from __future__ import annotations
 
+import datetime as dt
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -29,8 +30,10 @@ JOIN mart.fra_fatal_crossing_incidents i
   ON i.incident_date BETWEEN f.crash_date - 1 AND f.crash_date + 1
 
 -- No state join: recent Form 57 rows often omit statecode; the location box already constrains state.
+-- Scale longitude box by 1/cos(lat) so high-latitude crashes (e.g. Alaska) within 5 km are never clipped.
 WHERE f.latitude IS NOT NULL
-  AND abs(i.latitude - f.latitude) < {box} AND abs(i.longitude - f.longitude) < {box}
+  AND abs(i.latitude - f.latitude) < {lat_box}
+  AND abs(i.longitude - f.longitude) < {box} / GREATEST(cos(radians(f.latitude)), 0.1)
   AND f.year BETWEEN {y0} AND {y1}
 """
 
@@ -42,14 +45,23 @@ def levels(p: Pair) -> tuple:
     d = p["dist_km"]
     dist = 0 if d <= 0.1 else 1 if d <= 0.5 else 2 if d <= 1.5 else 3
     day = int(p["crash_date"] != p["incident_date"])
-    if p["hour"] is None or p["incident_time"] is None:
+    h = p["hour"]
+    m = 0 if p["minute"] is None else p["minute"]
+    if h is None or p["incident_time"] is None:
         tm = 3
     else:
-        fars_min = p["hour"] * 60 + (p["minute"] or 0)
-        fra_min = p["incident_time"].hour * 60 + p["incident_time"].minute
-        diff = abs(fars_min - fra_min)
-        diff = min(diff, 1440 - diff)
-        tm = 0 if diff <= 10 else 1 if diff <= 60 else 2
+        if h == 24 and m == 0:
+            fars_dt = dt.datetime.combine(p["crash_date"], dt.time(0, 0)) + dt.timedelta(days=1)
+        elif not (0 <= h <= 23) or not (0 <= m <= 59):
+            fars_dt = None
+        else:
+            fars_dt = dt.datetime.combine(p["crash_date"], dt.time(h, m))
+        if fars_dt is None:
+            tm = 3
+        else:
+            fra_dt = dt.datetime.combine(p["incident_date"], p["incident_time"])
+            diff = abs((fars_dt - fra_dt).total_seconds()) / 60.0
+            tm = 0 if diff <= 10 else 1 if diff <= 60 else 2
     fat = int(p["fatals"] == p["users_killed"])
     return (dist, day, tm, fat)
 
@@ -105,7 +117,10 @@ def fit(pairs: list[Pair], n_fields: int = 4, alpha: float = 0.5) -> FSModel:
 
 def assign(pairs: list[Pair], model: FSModel, threshold: float) -> dict:
     """Greedy one-to-one assignment by descending score. Returns {(year, st_case): pair+score}."""
-    scored = sorted(((model.score(p), p) for p in pairs), key=lambda t: -t[0])
+    scored = sorted(
+        ((model.score(p), p) for p in pairs),
+        key=lambda t: (-t[0], t[1]["dist_km"], t[1]["year"], t[1]["st_case"], t[1]["reportkey"]),
+    )
     used_fars, used_fra, out = set(), set(), {}
     for s, p in scored:
         if s < threshold:
@@ -119,11 +134,16 @@ def assign(pairs: list[Pair], model: FSModel, threshold: float) -> dict:
 
 
 def evaluate(pairs: list[Pair], model: FSModel, threshold: float) -> dict:
-    """Precision/recall on ID-labelled FARS crashes whose true FRA record is among the candidates."""
+    """Precision/recall on ID-labelled FARS crashes.
+
+    Recall is measured over labelled crashes whose true FRA record is among candidates;
+    precision includes every linked ID-labelled crash (including false links where the
+    true FRA partner is absent from candidates) so false positives are never hidden.
+    """
     truth = {(p["year"], p["st_case"]): p["reportkey"] for p in pairs if is_true_match(p)}
     links = assign(pairs, model, threshold)
-    labelled_links = {k: v for k, v in links.items() if k in truth}
-    correct = sum(1 for k, v in labelled_links.items() if v["reportkey"] == truth[k])
+    labelled_links = {k: v for k, v in links.items() if v.get("rail_crossing_id") is not None}
+    correct = sum(1 for k, v in labelled_links.items() if k in truth and v["reportkey"] == truth[k])
     return {
         "threshold": threshold,
         "labelled_crashes": len(truth),
@@ -134,8 +154,8 @@ def evaluate(pairs: list[Pair], model: FSModel, threshold: float) -> dict:
     }
 
 
-def load_pairs(conn, y0: int, y1: int, box_deg: float = 0.1) -> list[Pair]:
-    cur = conn.execute(CAND_SQL.format(box=box_deg, y0=y0, y1=y1))
+def load_pairs(conn, y0: int, y1: int, box_deg: float = 0.05) -> list[Pair]:
+    cur = conn.execute(CAND_SQL.format(lat_box=box_deg, box=box_deg, y0=y0, y1=y1))
     cols = [c.name for c in cur.description]
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     return [r for r in rows if r["dist_km"] <= 5.0]
@@ -144,10 +164,10 @@ def load_pairs(conn, y0: int, y1: int, box_deg: float = 0.1) -> list[Pair]:
 def run(conn, train_end: int = 2019, threshold: float = -2.0, report=print) -> int:
     """Fit, evaluate and write the links and evaluation tables. Returns the number of links.
 
-    Raises ValueError, leaving the tables untouched, when there is not enough ID-labelled data
+    Raises NotReady, leaving the tables untouched, when there is not enough ID-labelled data
     to fit the weights or to evaluate them on later years.
     """
-    pairs = load_pairs(conn, 2015, 2026)
+    pairs = load_pairs(conn, 2015, dt.date.today().year + 1)
     train = [p for p in pairs if p["year"] <= train_end]
     test = [p for p in pairs if p["year"] > train_end]
     model = fit(train)
@@ -165,8 +185,9 @@ def run(conn, train_end: int = 2019, threshold: float = -2.0, report=print) -> i
                       train_end, model.n_match, model.n_nonmatch))
     links = assign(pairs, model, threshold)
     conn.execute("TRUNCATE mart.fars_fra_links")
-    for (yr, case), v in links.items():
-        conn.execute("INSERT INTO mart.fars_fra_links VALUES (%s,%s,%s,%s,%s,%s)",
-                     (yr, case, v["reportkey"], v["score"], v["dist_km"], is_true_match(v)))
+    with conn.cursor() as cur, cur.copy(
+            "COPY mart.fars_fra_links (year, st_case, reportkey, score, dist_km, id_confirmed) FROM STDIN") as cp:
+        for (yr, case), v in links.items():
+            cp.write_row((yr, case, v["reportkey"], v["score"], v["dist_km"], is_true_match(v)))
     conn.commit()
     return len(links)

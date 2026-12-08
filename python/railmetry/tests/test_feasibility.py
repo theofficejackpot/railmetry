@@ -64,7 +64,6 @@ def test_build_feasibility_matrix_and_quintile_calibration():
 
 
 def test_pareto_filtering_and_feasibility_weighted_mip():
-    from railmetry import allocator
     # Crossing 0: high risk (0.8), hard to close (p=0.02); Crossing 1: medium risk (0.4), easy to close (p=0.20)
     lat = np.array([41.000, 42.000])
     lon = np.array([-87.000, -87.000])

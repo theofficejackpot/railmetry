@@ -90,13 +90,15 @@ null_3plus_pct <- round(100 * (1 - exp(-lam_clean) * (1 + lam_clean)))
 
 # Weekly simultaneous active congestion (Feb 2021 winter storms & 2022 STB-hearing window)
 ep_spans <- episodes |> mutate(end_dt = onset + 7 * weeks)
-active_wks <- tibble(wk = all_wks) |>
-  rowwise() |>
-  mutate(
-    n_active = sum(ep_spans$onset <= wk & ep_spans$end_dt > wk),
-    n_rr = n_distinct(ep_spans$railroad_mark[ep_spans$onset <= wk & ep_spans$end_dt > wk])
-  ) |>
-  ungroup()
+ep_s_num <- as.numeric(ep_spans$onset)
+ep_e_num <- as.numeric(ep_spans$end_dt)
+ep_rr_id <- match(ep_spans$railroad_mark, rrs)
+wk_num <- as.numeric(all_wks)
+active_wks <- tibble(
+  wk = all_wks,
+  n_active = vapply(wk_num, function(w) sum(ep_s_num <= w & ep_e_num > w), integer(1)),
+  n_rr = vapply(wk_num, function(w) length(unique(ep_rr_id[ep_s_num <= w & ep_e_num > w])), integer(1))
+)
 
 disrupt_start <- as.Date("2022-01-01")
 disrupt_end   <- as.Date("2022-10-01")
@@ -310,7 +312,7 @@ last_onset_possible <- max(weekly_dwell$period_start) - 7
 # Per-railroad right-censored forward base rate (ordinary weeks followed by >=1 onset within 4 wks)
 rr_fwd_base <- setNames(vapply(rrs, function(rr) {
   wks <- sort(unique(weekly_dwell$period_start[weekly_dwell$railroad_mark == rr]))
-  wks <- wks[wks <= last_onset_possible - 7 * 4]
+  wks <- wks[wks <= last_onset_possible - 7 * 4 - 3]
   od  <- as.numeric(sort(episodes$onset[episodes$railroad_mark == rr]))
   mean(vapply(as.numeric(wks), function(day) any(od > day + 3 & od <= day + 7 * 4 + 3), logical(1)))
 }, numeric(1)), rrs)

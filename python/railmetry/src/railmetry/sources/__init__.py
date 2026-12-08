@@ -1,3 +1,4 @@
+"""Registry of official federal rail data loaders."""
 from railmetry.sources.base import Loader, LoadResult
 from railmetry.sources.socrata import SocrataLoader
 from railmetry.sources.fars import FarsLoader
@@ -6,6 +7,23 @@ from railmetry.sources.narn import NarnLinesLoader
 from railmetry.sources.nws import NwsForecastLoader
 from railmetry.sources.stb import StbEp724Loader
 from railmetry.sources.stb_filings import StbFilingsLoader
+
+# Slim column lists matching clean.* views (logged to refresh_log.detail for provenance).
+ACCIDENTS_SELECT = [
+    "reportkey", "incidentkey", "date", "year",
+    "reportingrailroadcode", "reportingrailroadname", "maintenancerailroadcode", "subdivision",
+    "stateabbr", "countycode", "countyname", "latitude", "longitude",
+    "accidenttype", "accident_type_code", "primaryaccidentcausecode", "primaryaccidentcause",
+    "weathercondition", "temperature", "trainspeed", "totaldamagecost",
+    "hazmatcars", "hazmatcarsdamaged", "hazmatreleasedcars",
+    "totalkilledform54", "totalinjuredform54", "gxid",
+]
+
+CROSSING_INCIDENTS_SELECT = [
+    "reportkey", "gradecrossingid", "date", "time",
+    "statecode", "countycode", "cityname", "highwayuser",
+    "trainspeed", "crossinguserskilled", "crossingusersinjured",
+]
 
 # Slim Form 71 column list shared by current (m2f8-22s6) and historical (vhwz-raag) inventory.
 # Exact list is logged to public.refresh_log.detail on each load for provenance.
@@ -39,12 +57,14 @@ REGISTRY: dict[str, Loader] = {
             raw_table="raw.fra_accidents", clean_view="clean.fra_accidents",
             required_fields={"reportkey", "date", "reportingrailroadcode"},
             page_size=50_000,
+            select=ACCIDENTS_SELECT,
         ),
         SocrataLoader(
             name="fra_crossing_incidents", dataset_id="7wn6-i5b9",
             raw_table="raw.fra_crossing_incidents", clean_view="clean.fra_crossing_incidents",
             required_fields={"reportkey", "gradecrossingid", "date"},
             page_size=50_000,
+            select=CROSSING_INCIDENTS_SELECT,
         ),
         SocrataLoader(
             name="fra_crossing_inventory", dataset_id="m2f8-22s6",

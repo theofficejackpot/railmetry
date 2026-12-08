@@ -3,18 +3,34 @@
 
 # Values from `df` at the week nearest each date, NA when none is within `tol` days.
 at_week <- function(df, dates, tol = 3) {
-  if (!nrow(df)) return(rep(NA_real_, length(dates)))
-  vapply(as.numeric(dates), function(d) {
-    gap <- abs(as.numeric(df$period_start) - d)
-    i <- which.min(gap)
-    if (gap[i] <= tol) as.numeric(df$value[i]) else NA_real_
-  }, numeric(1))
+  if (!nrow(df) || !length(dates)) return(rep(NA_real_, length(dates)))
+  df <- df[!is.na(df$period_start), , drop = FALSE]
+  n <- nrow(df)
+  if (!n) return(rep(NA_real_, length(dates)))
+  ps <- as.numeric(df$period_start)
+  vals <- as.numeric(df$value)
+  if (is.unsorted(ps)) {
+    o <- order(ps)
+    ps <- ps[o]
+    vals <- vals[o]
+  }
+  ds <- as.numeric(dates)
+  pos <- findInterval(ds, ps)
+  left_i <- pmax(pos, 1L)
+  right_i <- pmin(pos + 1L, n)
+  d_left <- abs(ps[left_i] - ds)
+  d_right <- abs(ps[right_i] - ds)
+  best_i <- ifelse(d_left <= d_right, left_i, right_i)
+  best_d <- pmin(d_left, d_right)
+  ifelse(best_d <= tol, vals[best_i], NA_real_)
 }
 
 # Regular weekly series from reported rows, filling interior gaps linearly.
 weekly_ts <- function(df) {
   grid <- seq(min(df$period_start), max(df$period_start), by = "7 days")
-  idx <- vapply(df$period_start, function(d) which.min(abs(as.numeric(grid - d))), integer(1))
+  g0 <- as.numeric(grid[1])
+  idx <- pmin(pmax(as.integer(ceiling((as.numeric(df$period_start) - g0 - 3.5) / 7)) + 1L, 1L),
+              length(grid))
   v <- rep(NA_real_, length(grid)); v[idx] <- df$value
   v[length(v)] <- df$value[nrow(df)]      # the origin week is always a reported one
   stats::ts(stats::approx(seq_along(v), v, seq_along(v), rule = 2)$y, frequency = 52)
@@ -53,7 +69,13 @@ rk_backtest_forecasts <- function(df, actual = df, horizons = c(1, 2, 4, 8),
     y <- weekly_ts(known)
     parts <- stats::stl(y, s.window = "periodic", robust = TRUE)$time.series
     rem <- as.numeric(parts[, "remainder"])
-    z <- (rem[length(rem)] - stats::median(rem)) / (1.4826 * stats::mad(rem))
+    # stats::mad() already applies constant = 1.4826 for Gaussian SD consistency.
+    robust_sd <- stats::mad(rem)
+    z <- if (is.na(robust_sd) || robust_sd == 0) {
+      NA_real_
+    } else {
+      (rem[length(rem)] - stats::median(rem)) / robust_sd
+    }
     fc <- forecast::stlf(y, h = h_max, method = "ets", level = 80)
     target <- origin + 7 * horizons
     seen <- at_week(actual, target)
@@ -83,7 +105,13 @@ rk_backtest_forecasts <- function(df, actual = df, horizons = c(1, 2, 4, 8),
 #'   is better than "same as this week") and `coverage80` for methods with intervals
 #' @export
 rk_score_forecasts <- function(bt, by = character()) {
-  keys <- c(by, "origin", "horizon")
+  # Keep entity columns (e.g. railroad_mark, measure, sub_measure) in the per-case completeness
+  # key even when aggregating across them, so a missing value in one series does not drop others.
+  entity_cols <- setdiff(
+    names(bt),
+    c("origin", "horizon", "method", "forecast", "lo80", "hi80", "actual", by)
+  )
+  keys <- unique(c(by, entity_cols, "origin", "horizon"))
   case <- interaction(bt[keys], drop = TRUE)
   complete <- tapply(!is.na(bt$forecast) & !is.na(bt$actual), case, all)
   bt <- bt[complete[as.character(case)], ]
@@ -105,9 +133,14 @@ rk_score_forecasts <- function(bt, by = character()) {
 # Mean of the `weeks` before each reported week; NA unless at least 3/4 of them were reported.
 trailing_mean <- function(df, weeks) {
   d <- as.numeric(df$period_start)
-  vapply(seq_along(d), function(i) {
-    w <- df$value[d < d[i] - 3 & d >= d[i] - 7 * weeks - 3]
-    if (length(w) >= 0.75 * weeks) mean(w) else NA_real_
+  n <- length(d)
+  if (!n) return(numeric(0))
+  v <- as.numeric(df$value)
+  lo <- findInterval(d - 7 * weeks - 3 - 1e-9, d) + 1L
+  hi <- findInterval(d - 3 - 1e-9, d)
+  min_n <- 0.75 * weeks
+  vapply(seq_len(n), function(i) {
+    if (hi[i] - lo[i] + 1L >= min_n) mean(v[lo[i]:hi[i]]) else NA_real_
   }, numeric(1))
 }
 
@@ -120,7 +153,9 @@ trailing_mean <- function(df, weeks) {
 rk_rule_change <- function(df, threshold = 0.10, direction = c("up", "down"), baseline_weeks = 8) {
   direction <- match.arg(direction)
   df <- tidy_series(df)
-  change <- df$value / trailing_mean(df, baseline_weeks) - 1
+  base <- trailing_mean(df, baseline_weeks)
+  base <- ifelse(!is.na(base) & base > 0, base, NA_real_)
+  change <- df$value / base - 1
   if (direction == "down") change <- -change
   !is.na(change) & change >= threshold
 }
@@ -144,11 +179,15 @@ rk_score_alerts <- function(df, flag, direction = c("up", "down"), actual = df,
   actual <- tidy_series(actual)
   stopifnot(length(flag) == nrow(df))
   baseline <- trailing_mean(df, baseline_weeks)
+  baseline <- ifelse(!is.na(baseline) & baseline > 0, baseline, NA_real_)
   d <- as.numeric(df$period_start)
   a <- as.numeric(actual$period_start)
+  av <- as.numeric(actual$value)
+  lo_a <- findInterval(d + 3, a) + 1L
+  hi_a <- findInterval(d + 7 * hold_weeks + 3, a)
+  min_h <- 0.75 * hold_weeks
   after <- vapply(seq_along(d), function(i) {
-    w <- actual$value[a > d[i] + 3 & a <= d[i] + 7 * hold_weeks + 3]
-    if (length(w) >= 0.75 * hold_weeks) mean(w) else NA_real_
+    if (hi_a[i] - lo_a[i] + 1L >= min_h) mean(av[lo_a[i]:hi_a[i]]) else NA_real_
   }, numeric(1))
   change <- after / baseline - 1
   if (direction == "down") change <- -change

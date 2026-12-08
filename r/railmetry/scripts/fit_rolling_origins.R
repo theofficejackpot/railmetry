@@ -9,6 +9,7 @@ suppressPackageStartupMessages({
   library(dplyr)
   library(MASS)
   library(jsonlite)
+  library(parallel)
 })
 
 args <- commandArgs(trailingOnly = TRUE)
@@ -33,22 +34,42 @@ origins <- list(
        alloc_snap = "2015-12-31", te_s = 2016L, te_e = 2025L, regime = "2016-2025 (10-year)")
 )
 
+# Fetch yearly incident counts ONCE across all origins (sargable date range; replaces 15 scans).
+all_inc <- dbGetQuery(con, "
+  SELECT crossing_id, extract(year FROM incident_date)::int AS yr, count(*)::int AS n
+  FROM clean.fra_crossing_incidents
+  WHERE crossing_id IS NOT NULL
+    AND incident_date >= DATE '2003-01-01' AND incident_date < DATE '2026-01-01'
+  GROUP BY 1, 2
+")
+
+sum_inc <- function(y_start, y_end) {
+  sub <- all_inc[all_inc$yr >= y_start & all_inc$yr <= y_end, , drop = FALSE]
+  if (!nrow(sub)) return(setNames(integer(0), character(0)))
+  agg <- stats::aggregate(n ~ crossing_id, data = sub, FUN = sum)
+  setNames(as.integer(agg$n), agg$crossing_id)
+}
+
+# Fetch all required snapshot cutoffs ONCE in a single SQL query.
+need_snaps <- unique(unlist(lapply(origins, function(o) c(o$train_snap, o$alloc_snap))))
+snap_list_sql <- paste(sprintf("DATE '%s'", need_snaps), collapse = ", ")
+all_snaps <- dbGetQuery(con, sprintf("
+  SELECT *
+  FROM mart.crossing_snapshots
+  WHERE as_of_date IN (%s)
+    AND is_open AND crossing_type = 'Public' AND crossing_position = 'At Grade'
+    AND latitude IS NOT NULL AND longitude IS NOT NULL
+  ORDER BY as_of_date, crossing_id
+", snap_list_sql))
+all_snaps$as_of_date <- as.character(all_snaps$as_of_date)
+# Disconnect before fork() so libpq sockets are never shared across mclapply workers.
+dbDisconnect(con)
+
 pull_snap <- function(as_of, y_start, y_end) {
-  dbGetQuery(con, sprintf("
-    WITH inc AS (
-      SELECT crossing_id, count(*)::int AS y
-      FROM clean.fra_crossing_incidents
-      WHERE crossing_id IS NOT NULL AND extract(year FROM incident_date)::int BETWEEN %d AND %d
-      GROUP BY 1
-    )
-    SELECT s.*, COALESCE(inc.y, 0)::int AS y
-    FROM mart.crossing_snapshots s
-    LEFT JOIN inc USING (crossing_id)
-    WHERE s.as_of_date = '%s'
-      AND s.is_open AND s.crossing_type = 'Public' AND s.crossing_position = 'At Grade'
-      AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
-    ORDER BY s.crossing_id
-  ", y_start, y_end, as_of))
+  df <- all_snaps[all_snaps$as_of_date == as_of, , drop = FALSE]
+  ymap <- sum_inc(y_start, y_end)
+  df$y <- as.integer(coalesce(unname(ymap[df$crossing_id]), 0L))
+  df
 }
 
 prep <- function(df, years, ref = NULL) {
@@ -87,8 +108,7 @@ prep <- function(df, years, ref = NULL) {
   out
 }
 
-meta <- list()
-for (o in origins) {
+fit_one_origin <- function(o) {
   n_tr_yrs <- o$tr_e - o$tr_s + 1L
   n_te_yrs <- o$te_e - o$te_s + 1L
   tr_raw <- pull_snap(o$train_snap, o$tr_s, o$tr_e)
@@ -99,15 +119,9 @@ for (o in origins) {
       o$name, o$train_snap, nrow(tr_raw), o$alloc_snap, nrow(te_raw)
     ))
   }
-  # Training crash history at each allocation-cutoff crossing (for HSM EB shrinkage & Section 130)
-  tr_hist <- dbGetQuery(con, sprintf("
-    SELECT crossing_id, count(*)::int AS y_hist
-    FROM clean.fra_crossing_incidents
-    WHERE crossing_id IS NOT NULL AND extract(year FROM incident_date)::int BETWEEN %d AND %d
-    GROUP BY 1
-  ", o$tr_s, o$tr_e))
-  te_raw <- left_join(te_raw, tr_hist, by = "crossing_id")
-  te_raw$y_hist <- coalesce(te_raw$y_hist, 0L)
+  # Training crash history at each allocation-cutoff crossing (reuses hoisted all_inc)
+  tr_map <- sum_inc(o$tr_s, o$tr_e)
+  te_raw$y_hist <- as.integer(coalesce(unname(tr_map[te_raw$crossing_id]), 0L))
 
   tr <- prep(tr_raw, n_tr_yrs)
   te <- prep(te_raw, n_te_yrs, ref = attr(tr, "ref"))
@@ -120,7 +134,8 @@ for (o in origins) {
     else TRUE
   }, base_feats)
   f <- as.formula(paste("y ~", paste(c(feats, "offset(log(years))"), collapse = " + ")))
-  nb <- glm.nb(f, data = tr, control = glm.control(maxit = 100))
+  pois <- glm(f, family = poisson(), data = tr)
+  nb <- glm.nb(f, data = tr, etastart = pois$linear.predictors, control = glm.control(maxit = 100))
   te1 <- te; te1$years <- 1
   pred_nb <- as.numeric(predict(nb, te1, type = "response"))
   theta <- as.numeric(nb$theta)
@@ -148,14 +163,45 @@ for (o in origins) {
   write.csv(out_df, csv_path, row.names = FALSE)
 
   cal_ratio <- sum(n_te_yrs * pred_eb) / max(sum(te_raw$y), 1)
-  cat(sprintf("  %-12s | train=%s (%d-%d, n=%d) | alloc=%s (n=%d) | test=%d-%d (inc=%d) | theta=%.3f | beta_aadt=%.3f | cal=%.3f\n",
-              o$name, o$train_snap, o$tr_s, o$tr_e, nrow(tr_raw), o$alloc_snap, nrow(te_raw),
-              o$te_s, o$te_e, sum(te_raw$y), theta, beta_aadt, cal_ratio))
-  meta[[o$name]] <- c(o, list(n_train = nrow(tr_raw), n_alloc = nrow(te_raw),
-                              inc_train = sum(tr_raw$y), inc_test = sum(te_raw$y),
-                              nb_theta = theta, beta_aadt = beta_aadt,
-                              cal_ratio = round(cal_ratio, 3),
-                              csv = csv_path))
+  list(
+    log_line = sprintf("  %-12s | train=%s (%d-%d, n=%d) | alloc=%s (n=%d) | test=%d-%d (inc=%d) | theta=%.3f | beta_aadt=%.3f | cal=%.3f\n",
+                       o$name, o$train_snap, o$tr_s, o$tr_e, nrow(tr_raw), o$alloc_snap, nrow(te_raw),
+                       o$te_s, o$te_e, sum(te_raw$y), theta, beta_aadt, cal_ratio),
+    meta = c(o, list(n_train = nrow(tr_raw), n_alloc = nrow(te_raw),
+                     inc_train = sum(tr_raw$y), inc_test = sum(te_raw$y),
+                     nb_theta = theta, beta_aadt = beta_aadt,
+                     cal_ratio = round(cal_ratio, 3),
+                     csv = csv_path))
+  )
+}
+
+dc <- parallel::detectCores(logical = TRUE)
+if (is.na(dc)) dc <- 1L
+n_cores <- max(1L, min(length(origins), dc - 1L, 5L))
+origin_res <- if (.Platform$OS.type == "unix" && n_cores > 1L) {
+  parallel::mclapply(origins, fit_one_origin, mc.cores = n_cores)
+} else {
+  lapply(origins, fit_one_origin)
+}
+failed <- vapply(origin_res, function(x) is.null(x) || inherits(x, "try-error"), logical(1))
+if (any(failed)) {
+  msgs <- vapply(which(failed), function(idx) {
+    x <- origin_res[[idx]]
+    lbl <- origins[[idx]]$name
+    if (is.null(x)) {
+      sprintf("%s: worker returned NULL (likely killed or crashed)", lbl)
+    } else {
+      cond <- attr(x, "condition")
+      msg <- if (!is.null(cond)) conditionMessage(cond) else as.character(x)[1]
+      sprintf("%s: %s", lbl, trimws(msg))
+    }
+  }, character(1))
+  stop("Rolling-origin worker(s) failed:\n", paste(msgs, collapse = "\n"))
+}
+meta <- list()
+for (idx in seq_along(origins)) {
+  r <- origin_res[[idx]]
+  cat(r$log_line)
+  meta[[origins[[idx]]$name]] <- r$meta
 }
 writeLines(toJSON(meta, auto_unbox = TRUE, pretty = TRUE), file.path(out_dir, "manifest.json"))
-dbDisconnect(con)

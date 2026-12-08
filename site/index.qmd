@@ -10,18 +10,47 @@ toc: false
 #| include: false
 library(railmetry); library(dplyr)
 con <- rk_connect()
-sub <- DBI::dbGetQuery(con, "SELECT owner, subdivision, miles, trains_per_day, lines::text AS lines, cells::text AS cells FROM mart.subdivision")
-wx <- DBI::dbGetQuery(con, "
-  SELECT cell_lat, cell_lon, min(temp_f)::float8 AS low, max(temp_f)::float8 AS high,
-         min(day) AS first_day, max(day) AS last_day, max(fetched_at) AS fetched
-    FROM clean.nws_forecast GROUP BY 1, 2")
-hist <- DBI::dbGetQuery(con, "
-  SELECT t.owner, t.subdivision, count(DISTINCT a.reportkey)::int AS total,
-         count(DISTINCT a.reportkey) FILTER (WHERE a.temperature_f >= 90)::int AS hot,
-         count(DISTINCT a.reportkey) FILTER (WHERE a.temperature_f < 20)::int AS cold
-    FROM mart.accident_track t JOIN clean.fra_accidents a USING (reportkey)
-   WHERE a.year >= 2012 AND a.primary_cause_code ~ '^T[12]'
-   GROUP BY 1, 2")
+# Compute subdivision 7-day forecast low/high and assemble WATCH JSON directly in Postgres
+# (eliminates R JSON parse + re-serialize of ~190k coordinates on every index.qmd render).
+watch_row <- DBI::dbGetQuery(con, "
+  WITH wx_cell AS (
+    SELECT cell_lat, cell_lon, min(temp_f)::float8 AS low, max(temp_f)::float8 AS high
+      FROM clean.nws_forecast
+     WHERE temp_f IS NOT NULL
+     GROUP BY 1, 2
+  ),
+  sub_wx AS (
+    SELECT s.owner, s.subdivision, s.miles, s.trains_per_day, s.lines,
+           min(w.low)::float8 AS low, max(w.high)::float8 AS high
+      FROM mart.subdivision s
+      CROSS JOIN LATERAL jsonb_array_elements(s.cells) c
+      JOIN wx_cell w ON w.cell_lat = (c->>0)::int AND w.cell_lon = (c->>1)::int
+     GROUP BY s.owner, s.subdivision, s.miles, s.trains_per_day, s.lines
+  ),
+  hist AS (
+    SELECT t.owner, t.subdivision, count(DISTINCT a.reportkey)::int AS total,
+           count(DISTINCT a.reportkey) FILTER (WHERE a.temperature_f >= 90)::int AS hot,
+           count(DISTINCT a.reportkey) FILTER (WHERE a.temperature_f < 20)::int AS cold
+      FROM mart.accident_track t JOIN clean.fra_accidents a USING (reportkey)
+     WHERE a.year >= 2012 AND a.primary_cause_code ~ '^T[12]'
+     GROUP BY 1, 2
+  ),
+  joined AS (
+    SELECT s.owner, s.subdivision, s.miles, s.trains_per_day, s.low, s.high, s.lines,
+           COALESCE(h.total, 0) AS total, COALESCE(h.hot, 0) AS hot, COALESCE(h.cold, 0) AS cold
+      FROM sub_wx s LEFT JOIN hist h USING (owner, subdivision)
+  )
+  SELECT
+    count(*)::int AS n_sub,
+    count(*) FILTER (WHERE trains_per_day >= 5 AND low < 10)::int AS n_cold,
+    count(*) FILTER (WHERE trains_per_day >= 5 AND high >= 90)::int AS n_heat,
+    COALESCE(jsonb_agg(jsonb_build_object(
+      'o', owner, 's', subdivision, 'm', round(miles::numeric)::int,
+      't', trains_per_day, 'lo', low, 'hi', high,
+      'n', total, 'h', hot, 'c', cold, 'g', lines
+    ))::text, '[]') AS watch_json
+  FROM joined")
+wx_meta <- DBI::dbGetQuery(con, "SELECT max(fetched_at) AS fetched FROM clean.nws_forecast")
 stb <- read_stb(con) |>
   filter(sub_measure == "System", measure == "average_train_speed",
          railroad_mark %in% c("BNSF", "UP", "CSXT", "NS", "CN")) |>
@@ -58,32 +87,18 @@ dwell <- read_stb(con) |>
          railroad_mark %in% c("BNSF", "UP", "CSXT", "NS", "CN")) |>
   select(railroad_mark, sub_measure, period_start, value) |> collect()
 DBI::dbDisconnect(con)
-have <- nrow(sub) > 0 && nrow(wx) > 0
+have <- watch_row$n_sub[1] > 0 && !is.na(wx_meta$fetched[1])
 ```
 
 ```{r}
 #| label: build
 #| include: false
-have_map <- nrow(sub) > 0 && nrow(wx) > 0
+have_map <- have
 if (have_map) {
-cells <- lapply(sub$cells, jsonlite::fromJSON)
-long <- bind_rows(lapply(seq_len(nrow(sub)), function(i) {
-  data.frame(i = i, cell_lat = cells[[i]][, 1], cell_lon = cells[[i]][, 2])
-})) |> inner_join(wx, by = c("cell_lat", "cell_lon"))
-temps <- long |> group_by(i) |> summarise(low = min(low), high = max(high))
-d <- sub |> mutate(i = row_number()) |> inner_join(temps, by = "i") |>
-  left_join(hist, by = c("owner", "subdivision")) |>
-  mutate(across(c(total, hot, cold), ~ coalesce(.x, 0L)))
-features <- lapply(seq_len(nrow(d)), function(k) {
-  r <- d[k, ]
-  list(o = r$owner, s = r$subdivision, m = round(r$miles), t = r$trains_per_day,
-       lo = r$low, hi = r$high, n = r$total, h = r$hot, c = r$cold,
-       g = jsonlite::fromJSON(r$lines, simplifyVector = FALSE))
-})
 states <- ggplot2::map_data("state")
 outline <- unname(lapply(split(states[c("long", "lat")], states$group),
                          function(p) unname(as.matrix(round(p, 2)))))
-issued <- format(max(wx$fetched), "%b %d, %Y %H:%M %Z")
+issued <- format(wx_meta$fetched[1], "%b %d, %Y %H:%M %Z")
 
 # Approximate city or yard locations; STB reports terminals by name only.
 places <- read.table(sep = "|", header = TRUE, strip.white = TRUE, text = "
@@ -167,16 +182,15 @@ top_cross <- cx_grid
 
 if (have_map) {
   writeLines(paste0(
-    "const WATCH=", jsonlite::toJSON(features, auto_unbox = TRUE, na = "null"),
+    "const WATCH=", watch_row$watch_json[1],
     ";const STATES=", jsonlite::toJSON(outline),
     ";const TERMS=", jsonlite::toJSON(terms),
     ";const CROSS=", jsonlite::toJSON(top_cross, na = "null"), ";"), "map-data.js")
 }
 
 # "This week" figures, using the map's default thresholds.
-on <- if (have_map) filter(d, !is.na(trains_per_day), trains_per_day >= 5) else NULL
-n_cold <- if (have_map) sum(on$low < 10) else NA
-n_heat <- if (have_map) sum(on$high >= 90) else NA
+n_cold <- if (have_map) watch_row$n_cold[1] else NA
+n_heat <- if (have_map) watch_row$n_heat[1] else NA
 n_jam <- if (have_map) sum(terms$p >= 20) else NA
 latest <- rk_latest(stb)
 slower <- sum(latest$now < latest$year_ago, na.rm = TRUE)
@@ -185,7 +199,7 @@ lines_word <- function(n) paste(n, ifelse(n == 1, "rail line", "rail lines"))
 ```
 
 Open rail safety and service data, modeled from official federal sources.
-**As of:** service data week of `r format(max(stb$period_start), "%b %d, %Y")``r if (have_map) paste0(", weather forecast fetched ", format(max(wx$fetched), "%b %d, %Y")) else ""`.
+**As of:** service data week of `r format(max(stb$period_start), "%b %d, %Y")``r if (have_map) paste0(", weather forecast fetched ", format(wx_meta$fetched[1], "%b %d, %Y")) else ""`.
 
 ```{r}
 #| results: asis
@@ -263,7 +277,7 @@ cat("```{=html}\n<script>window.MAP_VERSION = '", format(as.numeric(Sys.time()),
 </details>
 </div>
 <script>
-// The map (about 4 MB of data) loads only when it is about to scroll into view.
+// The map loads only when it is about to scroll into view; fetch Leaflet and map-data in parallel.
 (function () {
   const target = document.getElementById("watch-map");
   const add = src => new Promise((ok, bad) => {
@@ -273,8 +287,10 @@ cat("```{=html}\n<script>window.MAP_VERSION = '", format(as.numeric(Sys.time()),
     const css = document.createElement("link");
     css.rel = "stylesheet"; css.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css";
     document.head.appendChild(css);
-    add("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js")
-      .then(() => add("map-data.js?v=" + window.MAP_VERSION)).then(() => add("map.js?v=" + window.MAP_VERSION))
+    Promise.all([
+      add("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"),
+      add("map-data.js?v=" + window.MAP_VERSION)
+    ]).then(() => add("map.js?v=" + window.MAP_VERSION))
       .catch(() => { target.textContent = "The map could not be loaded."; });
   }
   const seen = new IntersectionObserver((entries, obs) => {

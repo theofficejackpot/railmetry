@@ -14,6 +14,7 @@ suppressPackageStartupMessages({
   library(MASS)
   library(xgboost)
   library(jsonlite)
+  library(parallel)
 })
 
 con <- rk_connect()
@@ -25,6 +26,16 @@ train_years <- 2015:2021
 test_years  <- 2022:2025
 n_train_yrs <- length(train_years)
 n_test_yrs  <- length(test_years)
+
+# Hoist training-period incident lookup ONCE (sargable date bounds, avoids 3 identical scans).
+tr_inc_all <- dbGetQuery(con, sprintf("
+  SELECT crossing_id, count(*)::int AS y_tr
+  FROM clean.fra_crossing_incidents
+  WHERE crossing_id IS NOT NULL
+    AND incident_date >= DATE '%d-01-01' AND incident_date < DATE '%d-01-01'
+  GROUP BY 1
+", min(train_years), max(train_years) + 1L))
+y_tr_map <- setNames(as.integer(tr_inc_all$y_tr), tr_inc_all$crossing_id)
 
 # County lookup for cluster-robust SEs (2,894 US counties, 99.99% coverage on public at-grade)
 county_map <- dbGetQuery(con, "
@@ -40,7 +51,8 @@ pull_snapshot <- function(as_of, y_start, y_end) {
     WITH inc AS (
       SELECT crossing_id, count(*)::int AS y
       FROM clean.fra_crossing_incidents
-      WHERE crossing_id IS NOT NULL AND extract(year FROM incident_date)::int BETWEEN %d AND %d
+      WHERE crossing_id IS NOT NULL
+        AND incident_date >= DATE '%d-01-01' AND incident_date < DATE '%d-01-01'
       GROUP BY 1
     )
     SELECT s.*, COALESCE(inc.y, 0)::int AS y
@@ -50,7 +62,7 @@ pull_snapshot <- function(as_of, y_start, y_end) {
       AND s.is_open AND s.crossing_type = 'Public' AND s.crossing_position = 'At Grade'
       AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
     ORDER BY s.crossing_id
-  ", y_start, y_end, as_of))
+  ", y_start, y_end + 1L, as_of))
   left_join(df, county_map, by = "crossing_id")
 }
 
@@ -138,16 +150,20 @@ fit_stage <- function(tr_raw, te_raw, rich = FALSE, nrounds = 300, seed = 42) {
 
   f <- as.formula(paste("y ~", paste(c(feats, "offset(log(years))"), collapse = " + ")))
   pois <- glm(f, family = poisson(), data = tr)
-  nb   <- glm.nb(f, data = tr, control = glm.control(maxit = 100))
+  nb   <- glm.nb(f, data = tr, etastart = pois$linear.predictors, control = glm.control(maxit = 100))
   disp <- rk_dispersion(pois)
   cl_se <- rk_cluster_se(nb, tr$county_cluster)
 
-  Xtr <- model.matrix(as.formula(paste("~", paste(c(feats, "latitude", "longitude"), collapse = " + "), "- 1")), data = tr)
-  Xte <- model.matrix(as.formula(paste("~", paste(c(feats, "latitude", "longitude"), collapse = " + "), "- 1")), data = te)
+  xgb_f <- as.formula(paste("~", paste(c(feats, "latitude", "longitude"), collapse = " + "), "- 1"))
+  Xtr <- model.matrix(xgb_f, data = model.frame(xgb_f, data = tr, na.action = stats::na.pass))
+  Xte <- model.matrix(xgb_f, data = model.frame(xgb_f, data = te, na.action = stats::na.pass))
+  dc <- parallel::detectCores(logical = TRUE)
+  if (is.na(dc)) dc <- 1L
+  n_thr <- max(1L, min(8L, dc))
   set.seed(seed)
   xgb <- xgb.train(
     params = list(objective = "count:poisson", eta = 0.05, max_depth = 4, subsample = 0.8,
-                  colsample_bytree = 0.8, min_child_weight = 5, nthread = 4),
+                  colsample_bytree = 0.8, min_child_weight = 5, nthread = n_thr),
     data = xgb.DMatrix(Xtr, label = tr$y), nrounds = nrounds, verbose = 0
   )
 
@@ -157,15 +173,7 @@ fit_stage <- function(tr_raw, te_raw, rich = FALSE, nrounds = 300, seed = 42) {
   p_xgb  <- as.numeric(predict(xgb,  xgb.DMatrix(Xte))) / n_train_yrs
   bench  <- coalesce(te$trains_per_day, 0) * coalesce(te$aadt, 0)
 
-  # Training-period crash history at every test crossing (including crossings opened/reclassified
-  # between train_snap and alloc_snap, so newly opened crossings are not silently zeroed out).
-  tr_inc_all <- dbGetQuery(con, sprintf("
-    SELECT crossing_id, count(*)::int AS y_tr
-    FROM clean.fra_crossing_incidents
-    WHERE crossing_id IS NOT NULL AND extract(year FROM incident_date)::int BETWEEN %d AND %d
-    GROUP BY 1
-  ", min(train_years), max(train_years)))
-  y_tr_map <- setNames(as.integer(tr_inc_all$y_tr), tr_inc_all$crossing_id)
+  # Training-period crash history at every test crossing (reuses hoisted y_tr_map)
   y_train_for_te <- as.integer(coalesce(unname(y_tr_map[te$crossing_id]), 0L))
 
   beta_aadt <- unname(coef(nb)["log_aadt"])

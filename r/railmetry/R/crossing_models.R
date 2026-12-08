@@ -41,7 +41,7 @@ rk_crossing_frame <- function(panel, train_years, test_years) {
   base$y_test  <- as.numeric(yte[base$crossing_id]); base$y_test[is.na(base$y_test)] <- 0
   base$years_train <- length(train_years)
   base$years_test  <- length(test_years)
-  base$log_trains <- log1p(pmax(base$trains_per_day, 0))
+  base$log_trains <- log1p(pmax(ifelse(is.na(base$trains_per_day), 0, base$trains_per_day), 0))
   base$aadt_missing <- is.na(base$aadt)
   base$log_aadt <- log1p(pmax(ifelse(is.na(base$aadt), 0, base$aadt), 0))
   base$signal <- collapse(base$signs_or_signals)
@@ -55,35 +55,63 @@ rk_dispersion <- function(fit) sum(stats::residuals(fit, "pearson")^2) / fit$df.
 
 #' Fit Poisson, negative binomial, and XGBoost to the training window
 #' @export
-rk_fit_crossing_models <- function(d, nrounds = 300, seed = 42) {
+rk_fit_crossing_models <- function(d, nrounds = 300, seed = 42, nthread = 4L) {
   # Drop factors with a single level (cannot be estimated) so small/odd extracts still fit.
   cats <- Filter(function(v) nlevels(droplevels(d[[v]])) > 1, c("signal", "gates"))
   rhs <- paste(c("log_trains", "log_aadt", "aadt_missing", cats, "offset(log(years_train))"),
                collapse = " + ")
   f <- stats::as.formula(paste("y_train ~", rhs))
   pois <- stats::glm(f, family = stats::poisson(), data = d)
-  nb <- MASS::glm.nb(f, data = d, control = stats::glm.control(maxit = 100))
-  X <- stats::model.matrix(stats::as.formula(paste(
+  nb <- if (length(pois$linear.predictors) == nrow(d)) {
+    MASS::glm.nb(f, data = d, etastart = pois$linear.predictors,
+                 control = stats::glm.control(maxit = 100))
+  } else {
+    MASS::glm.nb(f, data = d, control = stats::glm.control(maxit = 100))
+  }
+  xgb_formula <- stats::as.formula(paste(
     "~", paste(c("log_trains", "log_aadt", "aadt_missing", cats, "latitude", "longitude"),
-               collapse = " + "), "- 1")), data = d)
+               collapse = " + "), "- 1"))
+  mf <- stats::model.frame(xgb_formula, data = d, na.action = stats::na.pass)
+  xgb_terms <- attr(mf, "terms")
+  xgb_xlevels <- stats::.getXlevels(xgb_terms, mf)
+  X <- stats::model.matrix(xgb_terms, mf)
   set.seed(seed)
   dtrain <- xgboost::xgb.DMatrix(X, label = d$y_train)
   xgb <- xgboost::xgb.train(
     params = list(objective = "count:poisson", eta = 0.05, max_depth = 4, subsample = 0.8,
-                  colsample_bytree = 0.8, min_child_weight = 5, nthread = 4),
+                  colsample_bytree = 0.8, min_child_weight = 5, nthread = as.integer(nthread)),
     data = dtrain, nrounds = nrounds, verbose = 0)
-  list(pois = pois, nb = nb, xgb = xgb, X = X, dispersion = rk_dispersion(pois))
+  list(pois = pois, nb = nb, xgb = xgb, X = X,
+       xgb_terms = xgb_terms, xgb_xlevels = xgb_xlevels, xgb_cols = colnames(X),
+       train_years = stats::median(d$years_train, na.rm = TRUE),
+       dispersion = rk_dispersion(pois))
+}
+
+# Build an XGBoost design matrix aligned to the training columns of a fitted model.
+xgb_design_matrix <- function(m, d) {
+  mf <- stats::model.frame(m$xgb_terms, data = d, xlev = m$xgb_xlevels, na.action = stats::na.pass)
+  X_new <- stats::model.matrix(m$xgb_terms, mf)
+  if (!identical(colnames(X_new), m$xgb_cols)) {
+    aligned <- matrix(0, nrow = nrow(X_new), ncol = length(m$xgb_cols),
+                      dimnames = list(NULL, m$xgb_cols))
+    common <- intersect(colnames(X_new), m$xgb_cols)
+    if (length(common)) aligned[, common] <- X_new[, common, drop = FALSE]
+    X_new <- aligned
+  }
+  X_new
 }
 
 #' Predicted incidents per year for every crossing, by model
 #' @export
 rk_predict_crossings <- function(m, d) {
+  X_new <- if (!is.null(m$xgb_terms)) xgb_design_matrix(m, d) else m$X
+  xgb_denom <- if (!is.null(m$train_years)) m$train_years else d$years_train
   data.frame(
     crossing_id = d$crossing_id,
     pois = as.numeric(stats::predict(m$pois, d, type = "response")) / d$years_train,
     nb   = as.numeric(stats::predict(m$nb,   d, type = "response")) / d$years_train,
-    # XGBoost is trained on window totals (no offset), so divide by window length -> per-year rate.
-    xgb  = as.numeric(stats::predict(m$xgb, xgboost::xgb.DMatrix(m$X))) / d$years_train
+    # XGBoost is trained on window totals (no offset), so divide by training window length -> per-year rate.
+    xgb  = as.numeric(stats::predict(m$xgb, xgboost::xgb.DMatrix(X_new))) / xgb_denom
   )
 }
 
@@ -95,7 +123,8 @@ rk_predict_crossings <- function(m, d) {
 #' @export
 rk_evaluate <- function(pred, d, tops = c(0.01, 0.05, 0.10)) {
   y <- d$y_test; total <- sum(y)
-  bench <- (d$trains_per_day %||% 0) * ifelse(is.na(d$aadt), 0, d$aadt)
+  trains <- if (is.null(d$trains_per_day)) 0 else ifelse(is.na(d$trains_per_day), 0, d$trains_per_day)
+  bench <- trains * ifelse(is.na(d$aadt), 0, d$aadt)
   scores <- cbind(pred[c("pois", "nb", "xgb")], exposure_only = bench)
   cap <- do.call(rbind, lapply(names(scores), function(nm) {
     o <- order(scores[[nm]], decreasing = TRUE)
@@ -186,25 +215,37 @@ rk_bootstrap_capture <- function(scores, y, tops = c(0.01, 0.05, 0.10), pairs = 
     pt[m, ] <- cs[targets] / tot0
   }
 
-  # Exact bootstrap using multinomial draw counts over pre-sorted indices (zero re-sorting)
+  # Exact bootstrap using multinomial draw counts over pre-sorted indices (zero re-sorting).
+  # Only prefix `lim` (~1.15x max target) is scanned on the fast path; falls back to full vector
+  # if a rare replicate has fewer than max(targets) total weight in the prefix (bit-identical).
+  nz <- which(y > 0)
+  y_nz <- y[nz]
+  max_tgt <- max(targets)
+  lim <- min(n, as.integer(ceiling(max_tgt * 1.15)) + 32L)
+  ords_pre <- lapply(ords, `[`, seq_len(lim))
+  ys_pre <- lapply(ys_ord, `[`, seq_len(lim))
+
   set.seed(seed)
   boot_vals <- array(NA_real_, dim = c(B, length(nms), length(tops)), dimnames = list(NULL, nms, NULL))
   for (b in seq_len(B)) {
     w <- tabulate(sample.int(n, n, replace = TRUE), nbins = n)
-    tot_b <- sum(w * y)
+    tot_b <- sum(w[nz] * y_nz)
     if (tot_b <= 0) next
     for (m in seq_along(nms)) {
-      wo <- w[ords[[m]]]
-      yo <- ys_ord[[m]]
+      wo <- w[ords_pre[[m]]]
       cs_n <- cumsum(wo)
-      cs_y <- cumsum(wo * yo)
-      for (t_i in seq_along(targets)) {
-        tgt <- targets[t_i]
-        k <- which(cs_n >= tgt)[1]
-        prev_n <- if (k > 1L) cs_n[k - 1L] else 0
-        prev_y <- if (k > 1L) cs_y[k - 1L] else 0
-        boot_vals[b, m, t_i] <- (prev_y + (tgt - prev_n) * yo[k]) / tot_b
+      if (cs_n[lim] >= max_tgt) {
+        yo <- ys_pre[[m]]
+      } else {
+        wo <- w[ords[[m]]]
+        yo <- ys_ord[[m]]
+        cs_n <- cumsum(wo)
       }
+      cs_y <- cumsum(wo * yo)
+      ks <- findInterval(targets - 1L, cs_n) + 1L
+      prev_n <- ifelse(ks > 1L, cs_n[pmax(ks - 1L, 1L)], 0)
+      prev_y <- ifelse(ks > 1L, cs_y[pmax(ks - 1L, 1L)], 0)
+      boot_vals[b, m, ] <- (prev_y + (targets - prev_n) * yo[ks]) / tot_b
     }
   }
 

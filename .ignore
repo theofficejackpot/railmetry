@@ -1,0 +1,10 @@
+# Keep LLM/ripgrep/fd code searches fast and free of generated/vendored bloat.
+python/railmetry/.venv/
+python/railmetry/uv.lock
+site/_site/
+site/.quarto/
+site/map-data.js
+docs/private/
+.pytest_cache/
+**/__pycache__/
+*.pyc

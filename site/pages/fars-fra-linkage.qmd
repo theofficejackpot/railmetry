@@ -10,16 +10,16 @@ pagetitle: "Crash linkage | Railmetry"
 library(railmetry); library(dplyr); library(ggplot2)
 con <- rk_connect()
 ev <- DBI::dbGetQuery(con, "SELECT * FROM mart.fars_fra_eval ORDER BY threshold")
-# Joins (not per-row EXISTS) so the 250K raw Form 57 rows are scanned once.
+# Joins against indexed clean.fra_crossing_incidents (avoids scanning 525 MB raw JSONB).
 dq <- DBI::dbGetQuery(con, "
   WITH lab AS (SELECT year, st_case, crash_date, rail_crossing_id FROM clean.fars_crashes
                WHERE rail_crossing_id IS NOT NULL AND year BETWEEN 2020 AND 2024),
   any_fra AS (SELECT DISTINCT lab.year, lab.st_case FROM lab
-               JOIN raw.fra_crossing_incidents r ON r.payload->>'gradecrossingid' = lab.rail_crossing_id
-              WHERE abs(public.try_date(r.payload->>'date') - lab.crash_date) <= 1),
+               JOIN clean.fra_crossing_incidents r ON r.crossing_id = lab.rail_crossing_id
+              WHERE r.incident_date BETWEEN lab.crash_date - 1 AND lab.crash_date + 1),
   fatal_fra AS (SELECT DISTINCT lab.year, lab.st_case FROM lab
                JOIN mart.fra_fatal_crossing_incidents i ON i.crossing_id = lab.rail_crossing_id
-              WHERE abs(i.incident_date - lab.crash_date) <= 1)
+              WHERE i.incident_date BETWEEN lab.crash_date - 1 AND lab.crash_date + 1)
   SELECT (SELECT count(*) FROM lab)::int AS labelled,
          (SELECT count(*) FROM any_fra)::int AS has_any_fra,
          (SELECT count(*) FROM fatal_fra)::int AS has_fatal_fra")

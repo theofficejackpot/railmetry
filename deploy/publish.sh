@@ -9,10 +9,11 @@
 #   DEPLOY_PATH  web root (default /var/www/railmetry; must end in /railmetry)
 #   SITE_URL     address to check afterwards (default https://railmetry.com)
 #
-# Usage: deploy/publish.sh [--dry-run] [--refresh] [--no-render]
-#   --dry-run    show what would change on the server, change nothing
-#   --refresh    fetch a new weather forecast first (a few minutes)
-#   --no-render  publish the existing site/_site
+# Usage: deploy/publish.sh [--dry-run] [--refresh] [--weather-only] [--no-render]
+#   --dry-run      show what would change on the server, change nothing
+#   --refresh      fetch a new weather forecast first (a few seconds)
+#   --weather-only render only index.qmd (skip full 12-page rebuild)
+#   --no-render    publish the existing site/_site
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,11 +31,12 @@ DEPLOY_PATH=${DEPLOY_PATH:-/var/www/railmetry}
 SITE_URL=${SITE_URL:-https://railmetry.com}
 
 die() { echo "publish: $*" >&2; exit 1; }
-dry=0; refresh=0; render=1
+dry=0; refresh=0; render=1; weather_only=0
 for a in "$@"; do
   case $a in
     --dry-run) dry=1 ;;
     --refresh) refresh=1 ;;
+    --weather-only) weather_only=1 ;;
     --no-render) render=0 ;;
     *) die "unknown option $a" ;;
   esac
@@ -43,6 +45,7 @@ done
 [ -n "${DEPLOY_HOST:-}" ] || die "set DEPLOY_HOST (copy deploy/publish.env.example to deploy/publish.env)"
 # rsync --delete removes whatever is not in the build, so be strict about where it points.
 case $DEPLOY_PATH in
+  *../*|*/..|*/..*) die "DEPLOY_PATH must not contain '..': '$DEPLOY_PATH'" ;;
   /*/railmetry) ;;
   *) die "DEPLOY_PATH must be an absolute path ending in /railmetry, got '$DEPLOY_PATH'" ;;
 esac
@@ -53,32 +56,49 @@ if [ "$refresh" = 1 ]; then
   echo "== weather forecast"
   (cd "$repo/python/railmetry" && uv run railmetry refresh --source nws_forecast)
 fi
-if [ "$render" = 1 ]; then
-  echo "== render (about 3 minutes)"
-  command -v quarto >/dev/null || die "quarto not found"
-  R CMD INSTALL "$repo/r/railmetry" >/dev/null 2>&1 || die "could not install the R package"
-  (cd "$repo/site" && quarto render) || die "render failed; nothing was published"
-fi
-
 built="$repo/site/_site"
-for f in index.html map.js map-data.js search.json methods.html pages/service-pulse.html pages/crossing-risk.html; do
-  [ -s "$built/$f" ] || die "build is incomplete ($f is missing); nothing was published"
-done
+if [ "$render" = 1 ]; then
+  command -v quarto >/dev/null || die "quarto not found"
+  if [ "$weather_only" = 1 ]; then
+    echo "== render index.qmd (--weather-only)"
+    rm -f "$built/map-data.js" "$repo/site/map-data.js"
+    (cd "$repo/site" && quarto render index.qmd) || die "render failed; nothing was published"
+  else
+    echo "== render"
+    R CMD INSTALL "$repo/r/railmetry" >/dev/null 2>&1 || die "could not install the R package"
+    (cd "$repo/site" && quarto render) || die "render failed; nothing was published"
+  fi
+fi
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-# Only web file types go to the server. Anything else in the build (a stray script, data file or
-# editor leftover) is left behind and reported.
-(cd "$built" && find . -type f ! -name '.*' \( -name '*.html' -o -name '*.css' -o -name '*.js' -o -name '*.json' \
-  -o -name '*.png' -o -name '*.svg' -o -name '*.woff' -o -name '*.woff2' \) -print0) |
-  while IFS= read -r -d '' f; do
-    mkdir -p "$stage/$(dirname "$f")"
-    cp "$built/$f" "$stage/$f"
+if [ "$weather_only" = 1 ]; then
+  [ -s "$built/index.html" ] || die "build is incomplete (index.html is missing); nothing was published"
+  cp -p "$built/index.html" "$stage/"
+  if [ -s "$built/map-data.js" ]; then
+    cp -p "$built/map-data.js" "$stage/"
+  fi
+  kept=$(find "$stage" -type f | wc -l | tr -d ' ')
+  echo "== $kept file(s) to publish (--weather-only, $(du -sh "$stage" | cut -f1))"
+else
+  for f in index.html map.js map-data.js search.json methods.html pages/service-pulse.html pages/crossing-risk.html; do
+    [ -s "$built/$f" ] || die "build is incomplete ($f is missing); nothing was published"
   done
-total=$(find "$built" -type f | wc -l | tr -d ' ')
-kept=$(find "$stage" -type f | wc -l | tr -d ' ')
-echo "== $kept of $total built files to publish ($(du -sh "$stage" | cut -f1))"
-[ "$kept" = "$total" ] || echo "   left behind: $((total - kept)) file(s) that are not web assets"
+  # Only web file types go to the server. Anything else in the build (a stray script, data file or
+  # editor leftover) is left behind and reported.
+  rsync -a \
+    --exclude='.*' \
+    --include='*/' \
+    --include='*.html' --include='*.css' --include='*.js' --include='*.json' \
+    --include='*.png' --include='*.svg' --include='*.woff' --include='*.woff2' \
+    --exclude='*' \
+    --prune-empty-dirs \
+    "$built/" "$stage/"
+  total=$(find "$built" -type f | wc -l | tr -d ' ')
+  kept=$(find "$stage" -type f | wc -l | tr -d ' ')
+  echo "== $kept of $total built files to publish ($(du -sh "$stage" | cut -f1))"
+  [ "$kept" = "$total" ] || echo "   left behind: $((total - kept)) file(s) that are not web assets"
+fi
 chmod -R u=rwX,go=rX "$stage"
 
 if [ "$DEPLOY_HOST" = local ]; then
@@ -91,7 +111,11 @@ else
 fi
 
 # --checksum: every render rewrites timestamps, so compare contents and send only what changed.
-flags=(-rlpz --checksum --delete --delay-updates --exclude=.well-known/)
+if [ "$weather_only" = 1 ]; then
+  flags=(-rlpz --checksum --delay-updates)
+else
+  flags=(-rlpz --checksum --delete --delay-updates --exclude=.well-known/)
+fi
 if [ "$dry" = 1 ]; then
   echo "== dry run: changes that would be made to $DEPLOY_PATH"
   rsync "${flags[@]}" --dry-run --itemize-changes "$stage/" "$target"
@@ -100,10 +124,21 @@ if [ "$dry" = 1 ]; then
 fi
 echo "== copy to $DEPLOY_PATH"
 rsync "${flags[@]}" "$stage/" "$target"
+if [ "$weather_only" = 1 ] && [ ! -s "$built/map-data.js" ]; then
+  if [ "$DEPLOY_HOST" = local ]; then
+    rm -f "$DEPLOY_PATH/map-data.js"
+  else
+    ssh -o BatchMode=yes "$DEPLOY_HOST" "rm -f '$DEPLOY_PATH/map-data.js'"
+  fi
+fi
 
 echo "== check $SITE_URL"
 bad=0
-for p in / /pages/service-pulse.html /pages/crossing-risk.html /methods.html /search.json /map.js /map-data.js; do
+check_paths=(/ /pages/service-pulse.html /pages/crossing-risk.html /methods.html /search.json /map.js)
+if [ "$weather_only" = 0 ] || [ -s "$built/map-data.js" ]; then
+  check_paths+=(/map-data.js)
+fi
+for p in "${check_paths[@]}"; do
   code=$(curl -s -o /dev/null --max-time 30 -w '%{http_code}' "$SITE_URL$p") || code=000
   echo "$code $p"
   [ "$code" = 200 ] || bad=1

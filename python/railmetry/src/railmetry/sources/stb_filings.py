@@ -40,7 +40,7 @@ STALE_DAYS = 21                                   # filings are weekly; older me
 
 def list_filings(page_html: str) -> list[tuple[str, str, dt.date]]:
     """(url, railroad, filing_date) for every spreadsheet filing linked on the page."""
-    out = {}
+    out: dict[str, tuple[str, dt.date]] = {}
     for href in re.findall(r'href="([^"]+)"', page_html):
         url = urljoin(PAGE, html.unescape(href))
         path = unquote(url)
@@ -52,8 +52,9 @@ def list_filings(page_html: str) -> list[tuple[str, str, dt.date]]:
             continue
         date = dt.date(int(m[1]), int(m[2]), int(m[3]))
         if date >= FIRST_DATE:
-            out[(parts[0], date)] = quote(unquote(url), safe=":/")
-    return sorted(((url, rr, d) for (rr, d), url in out.items()), key=lambda t: (t[2], t[1]))
+            norm_url = quote(unquote(url), safe=":/")
+            out[norm_url] = (parts[0], date)
+    return sorted(((url, rr, d) for url, (rr, d) in out.items()), key=lambda t: (t[2], t[1], t[0]))
 
 
 def _cell(v):
@@ -66,14 +67,22 @@ def _cell(v):
 
 def read_first_sheet(data: bytes) -> list[list]:
     """Non-empty cells of the first sheet, row by row. Handles .xlsx and legacy .xls."""
-    if data[:2] == b"PK":
-        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        rows: Iterable = wb[wb.sheetnames[0]].iter_rows(values_only=True)
-    else:
-        book = xlrd.open_workbook(file_contents=data)
-        sh = book.sheet_by_index(0)
-        rows = ([xlrd.xldate_as_datetime(c.value, book.datemode) if c.ctype == xlrd.XL_CELL_DATE else c.value
-                 for c in sh.row(i)] for i in range(sh.nrows))
+    rows: Iterable | None = None
+    try:
+        from python_calamine import CalamineWorkbook  # optional fast Rust spreadsheet parser
+        wb = CalamineWorkbook.from_filelike(io.BytesIO(data))
+        rows = wb.get_sheet_by_index(0).to_python()
+    except Exception:
+        rows = None
+    if rows is None:
+        if data[:2] == b"PK":
+            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+            rows = wb[wb.sheetnames[0]].iter_rows(values_only=True)
+        else:
+            book = xlrd.open_workbook(file_contents=data)
+            sh = book.sheet_by_index(0)
+            rows = ([xlrd.xldate_as_datetime(c.value, book.datemode) if c.ctype == xlrd.XL_CELL_DATE else c.value
+                     for c in sh.row(i)] for i in range(sh.nrows))
     cleaned = ([_cell(c) for c in row if c not in (None, "")] for row in rows)
     return [r for r in cleaned if r]
 
@@ -171,8 +180,11 @@ class StbFilingsLoader(Loader):
         own = client is None
         client = client or http_client()
         try:
+            # --force intentionally re-parses stored sheets & refreshes clean.stb_filings
+            # even if stb.gov is temporarily unreachable.
             if force:
                 self._reparse(conn)
+                self._refresh_view(conn)
             page = client.get(PAGE)
             page.raise_for_status()
             listed = list_filings(page.text)
@@ -233,10 +245,11 @@ class StbFilingsLoader(Loader):
                     failed += 1
                     log.warning("stb_filings: %s %s: %s", rr, date, payload["error"])
                 if payload["rows"]:       # an unreadable body (error page, partial file) is not kept
-                    conn.execute(
-                        "INSERT INTO raw.stb_filings (url,railroad,filing_date,sha256,payload) VALUES (%s,%s,%s,%s,%s)",
+                    cur = conn.execute(
+                        "INSERT INTO raw.stb_filings (url,railroad,filing_date,sha256,payload) "
+                        "VALUES (%s,%s,%s,%s,%s) ON CONFLICT (url) DO NOTHING",
                         (url, rr, date, hashlib.sha256(r.content).hexdigest(), json.dumps(payload, default=str)))
-                    fetched += 1
+                    fetched += cur.rowcount
             if i % COMMIT_EVERY == 0:
                 conn.commit()
                 log.info("stb_filings: %d/%d", i, len(new))
@@ -250,11 +263,32 @@ class StbFilingsLoader(Loader):
 
     def _reparse(self, conn) -> None:
         rows = conn.execute("SELECT url, filing_date, payload->'rows' FROM raw.stb_filings").fetchall()
+        if not rows:
+            return
+        urls: list[str] = []
+        parsed_vals: list[str] = []
+        error_vals: list[str] = []
         for url, date, cells in rows:
             try:
-                payload = {"rows": cells, "parsed": parse_filing(cells, date), "error": None}
+                parsed = parse_filing(cells, date)
+                err = None
             except Exception as e:
-                payload = {"rows": cells, "parsed": None, "error": f"{type(e).__name__}: {e}"[:300]}
-            conn.execute("UPDATE raw.stb_filings SET payload=%s WHERE url=%s", (json.dumps(payload), url))
+                parsed = None
+                err = f"{type(e).__name__}: {e}"[:300]
+            urls.append(url)
+            parsed_vals.append(json.dumps(parsed))
+            error_vals.append(json.dumps(err))
+        # Single batched UPDATE touching only parsed/error (avoids rewriting stored sheet rows).
+        conn.execute(
+            """
+            UPDATE raw.stb_filings AS f
+            SET payload = jsonb_set(
+                jsonb_set(f.payload, '{parsed}', u.parsed_j, true),
+                '{error}', u.error_j, true
+            )
+            FROM unnest(%s::text[], %s::jsonb[], %s::jsonb[]) AS u(url, parsed_j, error_j)
+            WHERE f.url = u.url
+            """,
+            (urls, parsed_vals, error_vals),
+        )
         conn.commit()
-        self._refresh_view(conn)

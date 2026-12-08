@@ -28,8 +28,24 @@ test_that("missing weeks are interpolated, not dropped", {
   expect_equal(nrow(out$history), 260)
 })
 
-test_that("too-short series is rejected", {
+test_that("too-short or duplicate-date short-span series is rejected", {
   expect_error(rk_pulse(make_series(n = 60)))
+  dup_short <- rbind(make_series(n = 52, spike_at = 20), make_series(n = 52, spike_at = 20))
+  expect_error(rk_pulse(dup_short))
+})
+
+test_that("robust z-score uses single 1.4826 MAD scale (flags ~4.2-SD spike at k = 3.5)", {
+  set.seed(42)
+  t <- seq_len(156)
+  v <- 25 + 2 * sin(2 * pi * t / 52) + rnorm(156, sd = 1.0)
+  v[140] <- v[140] + 4.5
+  df <- data.frame(period_start = as.Date("2020-01-04") + 7 * (t - 1), value = v)
+  out <- rk_pulse(df, k = 3.5)
+  rem <- out$history$remainder
+  expected_z <- (rem[140] - stats::median(rem)) / stats::mad(rem)
+  expect_equal(out$history$z[140], expected_z, tolerance = 1e-10)
+  expect_gt(out$history$z[140], 3.5)
+  expect_true(out$history$anomaly[140])
 })
 
 test_that("latest vs year ago uses only reported rows", {

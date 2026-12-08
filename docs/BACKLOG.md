@@ -1,27 +1,16 @@
-# Railmetry / railmetry Backlog
+# Railmetry Backlog
 
 Vetted next-wave analyses and data enrichments parked here so the core site ships cleanly first.
 Every item uses official public APIs or bulk downloads only.
 
+## Shipped (moved out of backlog)
+
+- ~~**Budget-constrained crossing safety capital allocator (HiGHS MIP + closure feasibility)**~~ — shipped in `python/railmetry/src/railmetry/{allocation_core,allocator,feasibility}.py` and [capital-allocation.qmd](../site/pages/capital-allocation.qmd).
+- ~~**Wayside hot-bearing trend case study (public NTSB East Palestine docket)**~~ — shipped in [bearing-trends.qmd](../site/pages/bearing-trends.qmd).
+
 ## Near-term
 
-1. **Budget-constrained crossing safety capital allocator (HiGHS / OR-Tools MIP)**
-   - *Inputs:* Persisted leak-free Stage 4 crossing scores (`mart.crossing_model_scores`), Form 71
-     existing protection and nearby-signal fields (`wd_code`, `highwaynear`, `highwaytrafficsignal`,
-     `hwytrafficsgnlinterconn`, `highwaytrafficpresignals`), and published **FHWA CMF Clearinghouse**
-     Crash Modification Factors + unit cost ranges (flashing lights, standard gates, 4-quad gates,
-     traffic-signal preemption/pre-signals).
-   - *Formulation:* Multiple-choice knapsack maximizing expected collisions prevented under a total
-     budget (and optional state/corridor caps), with CMF/cost sensitivity curves—cleanly separating
-     predictive risk from causal treatment effects.
-
-2. **Wayside hot-bearing trend case study (public NTSB East Palestine docket)**
-   - *Data:* Public NTSB investigation detector sequence along the route.
-   - *Analysis:* Compare fixed single-detector alarm thresholds against within-train relative
-     bearing-temperature trending, explicitly analyzing the lead-time vs. false-alarm tradeoff in a
-     neutral, operational framing.
-
-3. **Phase 4 — Track failures & physics-based rail temperature (`T_rail`, ΔT)**
+1. **Phase 4 — Track failures & physics-based rail temperature (`T_rail`, ΔT)**
    - *Source:* Daily gridded or station weather (PRISM, gridMET, or NOAA GHCN-Daily) for historical
      denominators, plus `api.weather.gov` `skyCover`/`windSpeed` + solar elevation for 1–3 day peak
      rail temperature forecasts by subdivision (disclosing regional target RNT as a proxy).
@@ -32,31 +21,31 @@ Every item uses official public APIs or bulk downloads only.
      un-geocoded Form 54 rows by subdivision/milepost where available; guard against multiple-testing
      across weather metrics.
 
-4. **Smartphone track-quality measurement (Amtrak passenger demo)**
+2. **Smartphone track-quality measurement (Amtrak passenger demo)**
    - *Method:* Log 50–100 Hz phone accelerometer + GPS on both directions of a single Amtrak route,
      band-pass filter bogie/geometry frequencies, speed-normalize, snap to `clean.narn_lines`, and
      highlight mileposts with repeatable peaks across outbound and return trips overlaid against
      FRA Form 54 track-geometry history.
 
-5. **Mississippi River levels × grain rail congestion (case study)**
+3. **Mississippi River levels × grain rail congestion (case study)**
    - *Sources:* USGS Water Services river stage gauges (St. Louis / Memphis / Cairo), USDA AMS
      weekly Grain Transportation Report (carloads + secondary shuttle-car auction spreads), and
      STB EP 724 Midwest terminal dwell.
    - *Framing:* Present as an empirical case study controlling for harvest seasonality—not a
      predictive model, given the modest number of severe low-water seasons.
 
-6. **Sun glare at grade crossings**
+4. **Sun glare at grade crossings**
    - *Sources:* Existing Form 57 `visibility` (dawn/dusk/day/dark) + `viewobstruction` +
      `weathercondition`, paired with Census TIGER or OSM road azimuths and solar-position geometry.
    - *Control:* Account for rush-hour traffic volume coinciding with sunrise/sunset before
      recommending east-west anti-glare upgrades.
 
-7. **Amtrak host-railroad delays (corridor canary)**
+5. **Amtrak host-railroad delays (corridor canary)**
    - *Sources:* Official FRA / BTS quarterly Amtrak Host Railroad Delay Reports + Amtrak GTFS.
    - *Framing:* Label strictly as "Amtrak-attributed delays" and note longstanding Class I/Amtrak
      attribution disputes on the Methods page; quarterly route granularity, not subdivision-level.
 
-8. **Phase 7 — "Ask the Rail Network" investigative RAG**
+6. **Phase 7 — "Ask the Rail Network" investigative RAG**
    - *Sources:* eCFR Title 49 (FRA parts) + **NTSB CAROL** public rail investigation reports and
      probable causes, backed by `pgvector`.
    - *Evaluation:* Build a modest, curated evaluation Q&A set cross-referencing 49 CFR rules with

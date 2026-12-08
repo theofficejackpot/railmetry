@@ -19,11 +19,14 @@ from __future__ import annotations
 import argparse
 import gzip
 import os
+import re
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import load_publish_env as _load_publish_env, pg_bin as _pg_bin
 
 CURATED_TABLES = [
     "raw.fra_crossing_inventory",
@@ -32,7 +35,14 @@ CURATED_TABLES = [
     "mart.model_run",
     "mart.crossing_model_eval",
     "mart.crossing_model_scores",
+    "mart.service_backtest_forecasts",
+    "mart.service_backtest_flags",
 ]
+
+# PG 17.6+/18+/19 pg_dump directives unsupported by PG 16 psql/servers.
+_SKIP_DUMP_RE = re.compile(
+    rb"^(?:SET\s+transaction_timeout\s*=|\\(?:un)?restrict(?:\s|$))"
+)
 
 FULL_EXTRA_TABLES = [
     "raw.fra_crossing_history",
@@ -49,25 +59,35 @@ FULL_EXTRA_MATVIEWS = [
 ]
 
 
-def _pg_bin(name: str) -> str:
-    for cand in (
-        shutil.which(name),
-        f"/opt/homebrew/opt/postgresql@18/bin/{name}",
-        f"/usr/local/opt/postgresql@18/bin/{name}",
-    ):
-        if cand and Path(cand).exists():
-            return cand
-    raise RuntimeError(f"{name} not found on PATH")
-
-
 def _local_stats(dsn: str, tables: list[str]) -> list[tuple[str, int, str]]:
+    """Fetch approximate row counts and relation sizes in a single metadata query (<5 ms)."""
     psql = _pg_bin("psql")
+    values_sql = ", ".join(f"('{t}', {idx})" for idx, t in enumerate(tables))
+    sql = (
+        f"WITH req(tbl, ord) AS (VALUES {values_sql}) "
+        "SELECT r.tbl, COALESCE(c.oid::text, ''), "
+        "COALESCE(NULLIF(s.n_live_tup, 0), NULLIF(c.reltuples::bigint, -1), 0), "
+        "COALESCE(pg_size_pretty(pg_total_relation_size(c.oid)), '') "
+        "FROM req r "
+        "LEFT JOIN pg_class c ON c.oid = to_regclass(r.tbl) "
+        "LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid "
+        "ORDER BY r.ord;"
+    )
+    out = subprocess.check_output([psql, "-X", "-A", "-t", "-F", "\t", dsn, "-c", sql], text=True).strip()
     rows = []
-    for t in tables:
-        sql = f"SELECT count(*), pg_size_pretty(pg_total_relation_size('{t}')) FROM {t};"
-        out = subprocess.check_output([psql, "-X", "-A", "-t", "-F", "\t", dsn, "-c", sql], text=True).strip()
-        n_str, sz = out.split("\t")
-        rows.append((t, int(n_str), sz))
+    missing = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        t, oid_str, n_str, sz = line.split("\t")
+        if not oid_str:
+            missing.append(t)
+            continue
+        rows.append((t, max(int(float(n_str)), 0), sz))
+    if missing:
+        raise RuntimeError(f"missing local table(s): {', '.join(missing)}")
+    if len(rows) != len(tables):
+        raise RuntimeError(f"expected stats for {len(tables)} tables, got {len(rows)}")
     return rows
 
 
@@ -113,11 +133,16 @@ def sync(
             "-U", remote_user, "-d", remote_db,
         ]
     )
-    ssh_cmd = ["ssh", "-o", "BatchMode=yes", ssh_host, f"gunzip -c | {remote_psql}"]
+    remote_pipeline = f"bash -o pipefail -c {shlex.quote(f'gunzip -c | {remote_psql}')}"
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", ssh_host, remote_pipeline]
 
     # Note: omit --disable-triggers (requires superuser); pg_dump orders FK parents before children.
     # Avoid stdout/stderr PIPE deadlocks by streaming remote output directly to our stderr/stdout.
-    trunc_sql = f"BEGIN;\nTRUNCATE {', '.join(tables)} RESTART IDENTITY CASCADE;\n"
+    trunc_sql = (
+        "BEGIN;\n"
+        "SET LOCAL synchronous_commit = off;\n"
+        f"TRUNCATE {', '.join(tables)} RESTART IDENTITY;\n"
+    )
     post_lines = [f"REFRESH MATERIALIZED VIEW {mv};" for mv in matviews]
     post_lines.append("COMMIT;")
     for t in [*tables, *matviews]:
@@ -129,47 +154,68 @@ def sync(
     assert dump_proc.stdout is not None and ssh_proc.stdin is not None
 
     sent_raw = 0
+    rc_dump: int | None = None
+    broken_pipe = False
+    terminated_dump = False
     try:
         with gzip.GzipFile(fileobj=ssh_proc.stdin, mode="wb", compresslevel=6) as gz:
             gz.write(trunc_sql.encode("utf-8"))
-            while True:
-                chunk = dump_proc.stdout.read(1024 * 1024)
-                if not chunk:
-                    break
-                gz.write(chunk)
-                sent_raw += len(chunk)
-            gz.write(post_sql.encode("utf-8"))
+            buf = bytearray()
+            in_copy = False
+            for line in dump_proc.stdout:
+                if in_copy:
+                    if line in (b"\\.\n", b"\\.\r\n", b"\\."):
+                        in_copy = False
+                else:
+                    stripped = line.strip()
+                    if _SKIP_DUMP_RE.match(stripped):
+                        continue
+                    if stripped.startswith(b"COPY ") and stripped.endswith(b" FROM stdin;"):
+                        in_copy = True
+                buf.extend(line)
+                sent_raw += len(line)
+                if len(buf) >= 262144:
+                    gz.write(buf)
+                    buf.clear()
+            if buf:
+                gz.write(buf)
+                buf.clear()
+            # CRITICAL: verify pg_dump exited cleanly BEFORE sending COMMIT!
+            # Otherwise a failed/empty pg_dump would commit TRUNCATE and wipe the remote DB.
+            # On failure or empty dump, omit COMMIT (do not inject ROLLBACK into a potentially
+            # open COPY block; Postgres rolls back an uncommitted transaction on EOF).
+            dump_proc.stdout.close()
+            rc_dump = dump_proc.wait()
+            if rc_dump == 0 and sent_raw > 0:
+                gz.write(post_sql.encode("utf-8"))
     except BrokenPipeError:
-        pass
+        broken_pipe = True
     finally:
-        # Close both pipe ends before waiting so pg_dump cannot deadlock on a full pipe if ssh exits early.
-        dump_proc.stdout.close()
-        ssh_proc.stdin.close()
+        if not dump_proc.stdout.closed:
+            dump_proc.stdout.close()
+        if broken_pipe and dump_proc.poll() is None:
+            dump_proc.terminate()
+            terminated_dump = True
+        try:
+            ssh_proc.stdin.close()
+        except BrokenPipeError:
+            pass
 
-    rc_dump = dump_proc.wait()
+    if rc_dump is None:
+        rc_dump = dump_proc.wait()
     rc_ssh = ssh_proc.wait()
 
-    # Check remote psql before pg_dump so a remote failure isn't masked by local SIGPIPE (-13).
+    if rc_dump != 0 and rc_dump != -13 and not (terminated_dump and rc_dump == -15):
+        suffix = f"; remote psql exited {rc_ssh}" if rc_ssh != 0 else "; remote transaction rolled back"
+        raise RuntimeError(f"pg_dump failed (exit {rc_dump}){suffix}")
     if rc_ssh != 0:
         raise RuntimeError(f"remote psql failed (exit {rc_ssh})")
     if rc_dump != 0:
-        raise RuntimeError(f"pg_dump failed (exit {rc_dump})")
+        raise RuntimeError(f"pg_dump failed (exit {rc_dump}); remote transaction rolled back")
+    if sent_raw == 0:
+        raise RuntimeError("pg_dump produced 0 bytes; remote transaction rolled back")
 
     print(f"Synced {sent_raw / (1024 * 1024):.1f} MiB uncompressed SQL atomically to {remote_host}/{remote_db}.")
-
-
-def _load_publish_env() -> dict[str, str]:
-    env_file = Path(__file__).resolve().parent / "publish.env"
-    vals: dict[str, str] = {}
-    if not env_file.is_file():
-        return vals
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or "=" not in s:
-            continue
-        k, v = s.split("=", 1)
-        vals[k.strip()] = v.strip().strip('"').strip("'")
-    return vals
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -14,7 +14,12 @@ x <- DBI::dbGetQuery(con, "SELECT longitude, latitude FROM mart.crossing_counts 
 t <- DBI::dbGetQuery(con, "
   SELECT (floor(temperature_f / 10) * 10)::int AS temp, avg((primary_cause_code LIKE 'T1%')::int)::float8 AS shape,
          avg((primary_cause_code LIKE 'T2%')::int)::float8 AS rail
-    FROM clean.fra_accidents WHERE year >= 2012 AND temperature_f >= 0 AND temperature_f < 110 GROUP BY 1 ORDER BY 1")
+    FROM (SELECT DISTINCT ON (fa.reportkey) fa.temperature_f, coalesce(fa.primary_cause_code, '') AS primary_cause_code
+            FROM clean.fra_accidents fa
+           WHERE fa.year >= 2012 AND fa.reportkey IS NOT NULL
+           ORDER BY fa.reportkey, (fa.temperature_f IS NULL), fa.primary_cause_code NULLS LAST) a
+   WHERE temperature_f >= 0 AND temperature_f < 110
+   GROUP BY 1 ORDER BY 1")
 DBI::dbDisconnect(con)
 ```
 

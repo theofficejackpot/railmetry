@@ -133,8 +133,46 @@ def test_force_updates_the_view_even_if_stb_is_down(conn):
     names = ["UP/up_data_2017-05-24.xlsx"]
     loader().refresh(conn, client=client_for(names, lambda r: httpx.Response(200, content=sheet("2017-05-13", "2017-05-19"))))
     conn.execute("""UPDATE raw.stb_filings SET payload = jsonb_set(payload, '{parsed,speed}', '1')""")
+    conn.execute("REFRESH MATERIALIZED VIEW clean.stb_filings")
     conn.commit()
+    assert float(conn.execute("SELECT system_speed_mph FROM clean.stb_filings").fetchone()[0]) == 1.0
     down = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(503)))
     with pytest.raises(httpx.HTTPStatusError):
         loader().refresh(conn, force=True, client=down)
     assert float(conn.execute("SELECT system_speed_mph FROM clean.stb_filings").fetchone()[0]) == 24.5
+
+
+def test_crash_recovery_refreshes_view_when_zero_new_files_fetched(conn):
+    import hashlib
+    import json
+
+    names = ["UP/up_data_2017-05-24.xlsx"]
+    url = f"https://www.stb.gov/wp-content/uploads/files/rsir/{names[0]}"
+    raw_bytes = sheet("2017-05-13", "2017-05-19")
+    payload = f.build_payload(raw_bytes, dt.date(2017, 5, 24))
+    # Simulate a prior run that committed a batch into raw.stb_filings and crashed before refreshing clean.stb_filings.
+    conn.execute(
+        "INSERT INTO raw.stb_filings (url, railroad, filing_date, sha256, payload) VALUES (%s,%s,%s,%s,%s)",
+        (url, "UP", dt.date(2017, 5, 24), hashlib.sha256(raw_bytes).hexdigest(), json.dumps(payload, default=str)),
+    )
+    conn.commit()
+    assert conn.execute("SELECT count(*) FROM clean.stb_filings").fetchone()[0] == 0
+
+    res = loader().refresh(conn, client=client_for(names, lambda r: httpx.Response(500)))
+    assert res.status == "skipped" and res.rows == 1
+    assert conn.execute("SELECT count(*) FROM clean.stb_filings").fetchone()[0] == 1
+
+
+def test_read_first_sheet_falls_back_when_calamine_raises(monkeypatch):
+    import sys
+    import types
+
+    class _BrokenCalamineWorkbook:
+        @staticmethod
+        def from_filelike(_bio):
+            raise RuntimeError("corrupt legacy xls quirk")
+
+    fake_mod = types.SimpleNamespace(CalamineWorkbook=_BrokenCalamineWorkbook)
+    monkeypatch.setitem(sys.modules, "python_calamine", fake_mod)
+    rows = f.read_first_sheet(sheet("2017-05-13", "2017-05-19"))
+    assert f.parse_filing(rows, dt.date(2017, 5, 24))["speed"] == 24.5

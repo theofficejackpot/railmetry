@@ -13,6 +13,13 @@ from railmetry.sources.base import Loader, log
 BASE = "https://opendata.stb.gov/api/explore/v2.1/catalog/datasets/ep724-public-data"
 
 
+STB_SELECT = (
+    "railroad_mark,railroad_name,measure_name_analytics,measure_name_full,"
+    "sub_measure_analytics,report_period_start_date_analytics,"
+    "report_period_end_date_analytics,fact_value_analytics,measure_units,data_element_num"
+)
+
+
 class StbEp724Loader(Loader):
     name = "stb_ep724"
     raw_table = "raw.stb_ep724"
@@ -27,24 +34,40 @@ class StbEp724Loader(Loader):
         return metas.get("data_processed") or metas.get("modified")
 
     def fetch(self, client) -> Iterator[dict]:
-        with client.stream("GET", f"{BASE}/exports/jsonl") as r:
+        with client.stream("GET", f"{BASE}/exports/jsonl", params={"select": STB_SELECT}) as r:
             r.raise_for_status()
             for line in r.iter_lines():
                 if line.strip():
                     yield json.loads(line)
 
+    def fetch_raw_json_lines(self, client) -> Iterator[str] | None:
+        # Respect test stubs that override instance.fetch directly.
+        if "fetch" in self.__dict__:
+            return None
+
+        def _gen() -> Iterator[str]:
+            with client.stream("GET", f"{BASE}/exports/jsonl", params={"select": STB_SELECT}) as r:
+                r.raise_for_status()
+                for line in r.iter_lines():
+                    s = line.strip()
+                    if s:
+                        yield s
+
+        return _gen()
+
     def post_check(self, conn) -> str | None:
-        (dups,) = conn.execute(
-            """SELECT coalesce(sum(n - 1), 0) FROM (
-                   SELECT count(*) n FROM (
-                       SELECT payload->>'railroad_mark' r, payload->>'measure_name_analytics' m,
-                              coalesce(payload->>'sub_measure_analytics','') s,
-                              payload->>'report_period_start_date_analytics' d
-                       FROM raw.stb_ep724) k
-                   GROUP BY r, m, s, d HAVING count(*) > 1) g""").fetchone()
-        (undated,) = conn.execute(
-            "SELECT count(*) FROM raw.stb_ep724 WHERE public.try_date(payload->>'report_period_start_date_analytics') IS NULL"
+        # clean.stb_ep724 is DISTINCT ON (railroad_mark, measure, sub_measure, period_start)
+        # WHERE period_start IS NOT NULL, so dups == (raw_total - undated) - clean_total
+        # without needing a second 1.5M-row GROUP BY over raw.stb_ep724.
+        raw_total, undated = conn.execute(
+            """SELECT count(*)::bigint,
+                      count(*) FILTER (
+                          WHERE public.try_date(payload->>'report_period_start_date_analytics') IS NULL
+                      )::bigint
+               FROM raw.stb_ep724"""
         ).fetchone()
+        (clean_total,) = conn.execute("SELECT count(*)::bigint FROM clean.stb_ep724").fetchone()
+        dups = max((raw_total - undated) - clean_total, 0)
         warnings = []
         if dups:
             warnings.append(f"{dups} rows share a (railroad, measure, sub-measure, week) key; the portal has "

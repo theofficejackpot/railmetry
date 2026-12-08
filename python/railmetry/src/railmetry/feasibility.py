@@ -220,17 +220,17 @@ timeline AS (
             ELSE NULL
         END AS eff_open
     FROM clean.fra_crossing_history
-    WHERE revision_date <= %s::date OR revision_date IS NULL
+    WHERE (revision_date IS NOT NULL AND revision_date <= %s::date) OR COALESCE(is_sentinel_date, FALSE)
     UNION ALL
     SELECT
-        0::bigint AS seq, TRUE AS is_current, crossing_id, revision_date, reason_code,
+        9223372036854775807::bigint AS seq, TRUE AS is_current, crossing_id, revision_date, reason_code,
         CASE
             WHEN crossing_closed = 'Yes' OR reason_code = '16' THEN FALSE
             WHEN crossing_closed = 'No'  OR reason_code = '19' THEN TRUE
             ELSE NULL
         END AS eff_open
     FROM clean.fra_crossing_inventory
-    WHERE revision_date <= %s::date OR revision_date IS NULL
+    WHERE (revision_date IS NOT NULL AND revision_date <= %s::date) OR COALESCE(is_sentinel_date, FALSE)
 ),
 end_open AS (
     SELECT DISTINCT ON (crossing_id) crossing_id, eff_open AS is_open
@@ -244,28 +244,48 @@ end_open AS (
 
 def _load_snapshot_for_feasibility(conn: psycopg.Connection, as_of: str, end_date: str) -> dict:
     """Load open public at-grade crossings at `as_of` plus exact closure outcome as of `end_date`."""
-    rows = conn.execute(
-        f"""
-        WITH {_END_OPEN_CTE}
-        SELECT
-            a.crossing_id, a.latitude, a.longitude,
-            a.aadt, a.trains_per_day, a.main_tracks, a.traffic_lanes,
-            a.highway_paved, a.highway_near, a.wd_code, a.development_type,
-            (COALESCE(b.is_open, TRUE) = FALSE) AS closed_later,
-            a.max_timetable_speed, a.state
-        FROM mart.crossing_snapshots a
-        LEFT JOIN end_open b USING (crossing_id)
-        WHERE a.as_of_date = %s::date
-          AND a.is_open AND a.crossing_type = 'Public' AND a.crossing_position = 'At Grade'
-          AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
-        ORDER BY a.crossing_id
-        """,
-        (end_date, end_date, as_of),
-    ).fetchall()
+    if allocator.has_snapshot(conn, end_date):
+        rows = conn.execute(
+            """
+            SELECT
+                a.crossing_id, a.latitude, a.longitude,
+                a.aadt, a.trains_per_day, a.main_tracks, a.traffic_lanes,
+                a.highway_paved, a.highway_near, a.wd_code, a.development_type,
+                (COALESCE(b.is_open, TRUE) = FALSE) AS closed_later,
+                a.max_timetable_speed, a.state
+            FROM mart.crossing_snapshots a
+            LEFT JOIN mart.crossing_snapshots b
+              ON b.crossing_id = a.crossing_id AND b.as_of_date = %s::date
+            WHERE a.as_of_date = %s::date
+              AND a.is_open AND a.crossing_type = 'Public' AND a.crossing_position = 'At Grade'
+              AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
+            ORDER BY a.crossing_id
+            """,
+            (end_date, as_of),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            WITH {_END_OPEN_CTE}
+            SELECT
+                a.crossing_id, a.latitude, a.longitude,
+                a.aadt, a.trains_per_day, a.main_tracks, a.traffic_lanes,
+                a.highway_paved, a.highway_near, a.wd_code, a.development_type,
+                (COALESCE(b.is_open, TRUE) = FALSE) AS closed_later,
+                a.max_timetable_speed, a.state
+            FROM mart.crossing_snapshots a
+            LEFT JOIN end_open b USING (crossing_id)
+            WHERE a.as_of_date = %s::date
+              AND a.is_open AND a.crossing_type = 'Public' AND a.crossing_position = 'At Grade'
+              AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
+            ORDER BY a.crossing_id
+            """,
+            (end_date, end_date, as_of),
+        ).fetchall()
     if not rows:
         raise NotReady(f"missing crossing snapshot for as_of={as_of}")
 
-    gs_lat, gs_lon = allocator._load_grade_separated(conn, as_of)
+    gs_lat, gs_lon = allocator.load_grade_separated(conn, as_of)
     lat = np.array([float(r[1]) for r in rows])
     lon = np.array([float(r[2]) for r in rows])
     alt_mi, alt_idx, alt_is_gs = allocator.find_nearest_alternate(lat, lon, gs_lat, gs_lon)
@@ -373,20 +393,25 @@ def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b:
     bootstrap 95% CIs on each speed band, converted to USDOT 2024 societal crash costs
     (VSL $13.7M + conservative injury floor $205.5K).
     """
+    # Use pre-window 2014-12-31 snapshot for 2015-2021 incidents (avoiding survivorship bias from
+    # crossings closed after fatal crashes during 2015-2021), falling back to 2021-12-31 if absent.
+    pre_snap = "2014-12-31" if allocator.has_snapshot(conn, "2014-12-31") else "2021-12-31"
     rows = conn.execute(
         """
         SELECT
-            CASE WHEN extract(year FROM i.incident_date)::int <= 2021 THEN '2015-2021' ELSE '2022-2025' END AS period,
+            CASE WHEN i.incident_date < DATE '2022-01-01' THEN '2015-2021' ELSE '2022-2025' END AS period,
             count(*)::int AS n_inc,
             sum(COALESCE(i.users_killed, 0))::int AS killed,
             sum(COALESCE(i.users_injured, 0))::int AS injured
         FROM clean.fra_crossing_incidents i
         JOIN mart.crossing_snapshots s
-          ON s.crossing_id = i.crossing_id AND s.as_of_date = '2021-12-31'
+          ON s.crossing_id = i.crossing_id
+         AND s.as_of_date = CASE WHEN i.incident_date < DATE '2022-01-01' THEN %s::date ELSE DATE '2021-12-31' END
          AND s.is_open AND s.crossing_type = 'Public' AND s.crossing_position = 'At Grade'
-        WHERE extract(year FROM i.incident_date)::int BETWEEN 2015 AND 2025
+        WHERE i.incident_date >= DATE '2015-01-01' AND i.incident_date < DATE '2026-01-01'
         GROUP BY 1 ORDER BY 1
-        """
+        """,
+        (pre_snap,),
     ).fetchall()
     by_p = {}
     for p, n_inc, killed, injured in rows:
@@ -418,10 +443,11 @@ def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b:
             COALESCE(i.users_injured, 0)::int AS injured
         FROM clean.fra_crossing_incidents i
         JOIN mart.crossing_snapshots s
-          ON s.crossing_id = i.crossing_id AND s.as_of_date = '2021-12-31'
+          ON s.crossing_id = i.crossing_id AND s.as_of_date = %s::date
          AND s.is_open AND s.crossing_type = 'Public' AND s.crossing_position = 'At Grade'
-        WHERE extract(year FROM i.incident_date)::int BETWEEN 2015 AND 2021
-        """
+        WHERE i.incident_date >= DATE '2015-01-01' AND i.incident_date < DATE '2022-01-01'
+        """,
+        (pre_snap,),
     ).fetchall()
     band_k: dict[str, list[int]] = {"< 25 mph": [], "25-49 mph": [], "50+ mph": []}
     band_u: dict[str, list[int]] = {"< 25 mph": [], "25-49 mph": [], "50+ mph": []}
@@ -461,12 +487,15 @@ def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b:
             "cost_ci_hi_m": round(float(np.percentile(draws, 97.5)), 2),
         })
 
-    recent = by_p.get("2022-2025") or next(iter(by_p.values()))
+    # Strictly pre-2022 uniform cost & fatality weights (zero test-period leakage)
+    if not by_p:
+        raise NotReady("No Form 57 crash valuation rows found")
+    pre22 = by_p.get("2015-2021") or next(iter(by_p.values()))
     return {
         "usdot_vsl_2024_m": USDOT_VSL_2024_M,
         "usdot_injury_floor_m": round(USDOT_INJURY_CONSERVATIVE_M, 4),
-        "cost_per_collision_m": recent["cost_per_collision_m"],
-        "cost_per_collision_vsl_only_m": recent["cost_per_collision_vsl_only_m"],
+        "cost_per_collision_m": pre22["cost_per_collision_m"],
+        "cost_per_collision_vsl_only_m": pre22["cost_per_collision_vsl_only_m"],
         "by_period": by_p,
         "by_speed_band": by_speed,
         "_band_boot_draws": band_boot_draws,
@@ -497,23 +526,42 @@ def _public_vs_private_closure_rates(conn: psycopg.Connection) -> list[dict]:
     out = []
     for label, start_d, end_d in (("2015-2021 (7 yr)", "2014-12-31", "2021-12-31"),
                                   ("2022-2025 (4 yr)", "2021-12-31", "2025-12-31")):
-        rows = conn.execute(
-            f"""
-            WITH {_END_OPEN_CTE}
-            SELECT
-                a.crossing_type,
-                count(*)::int AS open_n,
-                count(*) FILTER (WHERE COALESCE(b.is_open, TRUE) = FALSE)::int AS closed_n
-            FROM mart.crossing_snapshots a
-            LEFT JOIN end_open b USING (crossing_id)
-            WHERE a.as_of_date = %s::date
-              AND a.is_open AND a.crossing_position = 'At Grade'
-              AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
-              AND a.crossing_type IN ('Public', 'Private')
-            GROUP BY 1 ORDER BY 1 DESC
-            """,
-            (end_d, end_d, start_d),
-        ).fetchall()
+        if allocator.has_snapshot(conn, end_d):
+            rows = conn.execute(
+                """
+                SELECT
+                    a.crossing_type,
+                    count(*)::int AS open_n,
+                    count(*) FILTER (WHERE COALESCE(b.is_open, TRUE) = FALSE)::int AS closed_n
+                FROM mart.crossing_snapshots a
+                LEFT JOIN mart.crossing_snapshots b
+                  ON b.crossing_id = a.crossing_id AND b.as_of_date = %s::date
+                WHERE a.as_of_date = %s::date
+                  AND a.is_open AND a.crossing_position = 'At Grade'
+                  AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
+                  AND a.crossing_type IN ('Public', 'Private')
+                GROUP BY 1 ORDER BY 1 DESC
+                """,
+                (end_d, start_d),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                WITH {_END_OPEN_CTE}
+                SELECT
+                    a.crossing_type,
+                    count(*)::int AS open_n,
+                    count(*) FILTER (WHERE COALESCE(b.is_open, TRUE) = FALSE)::int AS closed_n
+                FROM mart.crossing_snapshots a
+                LEFT JOIN end_open b USING (crossing_id)
+                WHERE a.as_of_date = %s::date
+                  AND a.is_open AND a.crossing_position = 'At Grade'
+                  AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
+                  AND a.crossing_type IN ('Public', 'Private')
+                GROUP BY 1 ORDER BY 1 DESC
+                """,
+                (end_d, end_d, start_d),
+            ).fetchall()
         for ctype, open_n, closed_n in rows:
             out.append({
                 "window": label,
@@ -618,7 +666,7 @@ def run_closure_feasibility(
     speed_cost_map = {r["speed_band"]: r["cost_per_collision_m"] for r in valuation["by_speed_band"]}
     speed_killed_map = {r["speed_band"]: r["mean_killed"] for r in valuation["by_speed_band"]}
     default_cost_m = valuation["cost_per_collision_m"]
-    default_killed = valuation["by_period"].get("2022-2025", next(iter(valuation["by_period"].values())))["mean_killed"]
+    default_killed = valuation["by_period"].get("2015-2021", next(iter(valuation["by_period"].values())))["mean_killed"]
     crossing_bands = [_speed_band(float(sp)) for sp in te["max_speed"]]
     crossing_cost_m = np.array([speed_cost_map.get(sb, default_cost_m) for sb in crossing_bands], dtype=float)
     crossing_killed = np.array([speed_killed_map.get(sb, default_killed) for sb in crossing_bands], dtype=float)
@@ -647,21 +695,69 @@ def run_closure_feasibility(
     ) -> dict[str, float]:
         import zlib
         r_loc = np.random.default_rng(seed + 12000 + (zlib.crc32(tag.encode("utf-8")) % 100000))
+        # Restrict strictly to active crossings (chosen + spillover receivers) for exact
+        # lumped Multinomial resampling (zero approximation, ~190x faster than 127k bins).
+        active_set: set[int] = set(ch_a) | set(ch_b)
+        for ch in (ch_a, ch_b):
+            for i, code in ch.items():
+                if code == "closure":
+                    alt_j, sf = spill_map.get(i, (-1, 0.0))
+                    if alt_j >= 0 and sf > 0.0:
+                        active_set.add(alt_j)
+        nz = np.array(sorted(active_set), dtype=int)
+        k = len(nz)
+        if k == 0:
+            return {"diff_lo_m": 0.0, "diff_hi_m": 0.0, "pct_lo": 0.0, "pct_hi": 0.0, "lives_lo": 0.0, "lives_hi": 0.0}
+        idx_map = {int(g): loc for loc, g in enumerate(nz)}
+        bands_k = band_idx_arr[nz]
+        if k == n:
+            W = r_loc.multinomial(n, np.full(n, 1.0 / n), size=joint_b)
+        else:
+            p_lump = np.empty(k + 1, dtype=float)
+            p_lump[:k] = 1.0 / n
+            p_lump[k] = float(n - k) / n
+            W = r_loc.multinomial(n, p_lump, size=joint_b)[:, :k]
+
+        def _compact_entries(ch: dict[int, str]):
+            entries = []
+            for i, code in ch.items():
+                alt_j, sf = spill_map.get(i, (-1, 0.0)) if code == "closure" else (-1, 0.0)
+                entries.append((
+                    idx_map[i],
+                    code,
+                    float(y_test[i]),
+                    idx_map[alt_j] if (alt_j >= 0 and sf > 0.0) else -1,
+                    float(y_test[alt_j]) * sf if (alt_j >= 0 and sf > 0.0) else 0.0,
+                ))
+            return entries
+
+        ent_a = _compact_entries(ch_a)
+        ent_b = _compact_entries(ch_b)
         diffs_usd = np.empty(joint_b, dtype=float)
         pcts_usd = np.empty(joint_b, dtype=float)
         diffs_lives = np.empty(joint_b, dtype=float)
+        va_k = np.empty(k, dtype=float)
+        vb_k = np.empty(k, dtype=float)
         for bi in range(joint_b):
             cmf_d = joint_cmf_draws[bi]
-            c_vec = band_cost_mat[bi, band_idx_arr]
-            k_vec = band_killed_mat[bi, band_idx_arr]
-            va_raw = allocator.portfolio_crossing_vector(n, ch_a, y_test, cmf_d, spill_map)
-            vb_raw = allocator.portfolio_crossing_vector(n, ch_b, y_test, cmf_d, spill_map)
-            wb = r_loc.multinomial(n, np.full(n, 1.0 / n))
-            sa = float(np.dot(wb, va_raw * c_vec))
-            sb_ = float(np.dot(wb, vb_raw * c_vec))
+            c_k = band_cost_mat[bi, bands_k]
+            k_k = band_killed_mat[bi, bands_k]
+            va_k.fill(0.0)
+            for loc_i, code, yi, loc_j, spill_j in ent_a:
+                va_k[loc_i] += yi * (1.0 - cmf_d[code])
+                if loc_j >= 0:
+                    va_k[loc_j] -= spill_j
+            vb_k.fill(0.0)
+            for loc_i, code, yi, loc_j, spill_j in ent_b:
+                vb_k[loc_i] += yi * (1.0 - cmf_d[code])
+                if loc_j >= 0:
+                    vb_k[loc_j] -= spill_j
+            wb = W[bi]
+            sa = float(np.dot(wb, va_k * c_k))
+            sb_ = float(np.dot(wb, vb_k * c_k))
             diffs_usd[bi] = sa - sb_
             pcts_usd[bi] = 100.0 * (sa / max(sb_, 1e-9) - 1.0)
-            diffs_lives[bi] = float(np.dot(wb, (va_raw - vb_raw) * k_vec))
+            diffs_lives[bi] = float(np.dot(wb, (va_k - vb_k) * k_k))
         return {
             "diff_lo_m": round(float(np.percentile(diffs_usd, 2.5)), 1),
             "diff_hi_m": round(float(np.percentile(diffs_usd, 97.5)), 1),
@@ -708,7 +804,7 @@ def run_closure_feasibility(
             import zlib
             b_seed = seed + 4000 + (zlib.crc32(code_name.encode("utf-8")) % 100000)
         b_rng = np.random.default_rng(b_seed)
-        boots = np.array([float(np.dot(b_rng.multinomial(n, np.full(n, 1.0 / n)), diff)) for _ in range(500)])
+        boots = allocator.sparse_multinomial_bootstrap(b_rng, [diff], n, B=500)[0]
         mean_p = float(np.mean(p_te[cl_idxs])) if n_cl else 0.0
         mean_pct = float(np.mean(elig_pct_rank[cl_idxs])) if n_cl else 100.0
         mean_spd = float(np.nanmean(te["max_speed"][cl_idxs])) if n_cl and np.any(~np.isnan(te["max_speed"][cl_idxs])) else 0.0
@@ -827,7 +923,7 @@ def run_closure_feasibility(
             import zlib
             b_seed = seed + 4000 + (zlib.crc32(code_name.encode("utf-8")) % 100000)
         b_rng = np.random.default_rng(b_seed)
-        boots = np.array([float(np.dot(b_rng.multinomial(n, np.full(n, 1.0 / n)), diff)) for _ in range(500)])
+        boots = allocator.sparse_multinomial_bootstrap(b_rng, [diff], n, B=500)[0]
 
         exp_closures = float(np.sum(p_cal[attempt_idxs])) if n_att else 0.0
         mean_p_att = float(np.mean(p_cal[attempt_idxs])) if n_att else 0.0

@@ -1,7 +1,9 @@
 [Unit]
 Description=railmetry nightly pg_dump
+OnFailure=railmetry-notify@%n.service
 
 [Service]
 Type=oneshot
 User=railmetry
+EnvironmentFile=-/etc/railmetry/env
 ExecStart=/srv/railmetry/repo/deploy/backup.sh

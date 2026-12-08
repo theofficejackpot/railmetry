@@ -6,10 +6,11 @@ For a server that already hosts other sites and has its nginx vhost, certificate
 The site is built on your own machine; only static files are copied. **Do not run `deploy/setup.sh`
 there.**
 
-1. `cp deploy/publish.env.example deploy/publish.env` and set `DEPLOY_HOST` (an SSH key login that
-   can write to the web root).
-2. `deploy/publish.sh --dry-run` to see what would change.
-3. `deploy/publish.sh` (add `--refresh` for a new weather forecast).
+1. `cp deploy/publish.env.example deploy/publish.env` and set `DEPLOY_HOST` (and optional `RAILMETRY_SSH_HOST` / `RAILMETRY_DB_*` if syncing to a remote Postgres DB).
+2. Run offline models locally before rendering after data refreshes (`run_crossing_models.R`, `fit_rolling_origins.R`, `run_service_backtest.R`, `railmetry run-allocator`, `run-rolling-backtest`, `run-feasibility`).
+3. If syncing to a remote Postgres DB: `python3 deploy/migrate.py --target all` then `python3 deploy/sync_db.py --scope curated` (use `--dry-run` first).
+4. `deploy/publish.sh --dry-run` to see what would change.
+5. `deploy/publish.sh` (add `--refresh --weather-only` for a fast weather-only forecast update).
 
 Nothing refreshes by itself this way: the pages show the data as of the last publish.
 

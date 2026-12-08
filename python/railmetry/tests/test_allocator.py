@@ -7,13 +7,14 @@ from railmetry import allocator
 
 def test_empirical_bayes_shrinkage_weights_history_more_at_high_prior():
     # Low-exposure crossing stays near NB prior; high-exposure crossing moves toward observed history
-    pred_nb = np.array([0.01, 1.0])
-    y_train = np.array([1.0, 14.0])  # 1/7=0.143/yr vs 14/7=2.0/yr
+    pred_nb = np.array([0.01, 1.0, -0.5])
+    y_train = np.array([1.0, 14.0, 0.0])  # 1/7=0.143/yr vs 14/7=2.0/yr
     eb = allocator.empirical_bayes_rate(pred_nb, y_train, theta=0.5, train_years=7)
-    # Low prior (mu=0.07 << theta=0.5): weight w ~ 0.88 -> stays close to 0.01
-    assert eb[0] < 0.04
-    # High prior (mu=7.0 >> theta=0.5): weight w ~ 0.067 -> moves close to 2.0
-    assert eb[1] > 1.85
+    # Exact Gamma-Poisson EB formula: w = 1 / (1 + 7*pred/0.5)
+    assert eb[0] == pytest.approx(0.026315789, rel=1e-4)
+    assert eb[1] == pytest.approx(1.933333333, rel=1e-4)
+    # Negative NB prior is clamped to 0.0 (never negative rate)
+    assert eb[2] == pytest.approx(0.0)
 
 
 def test_objective_uses_one_minus_cmf_and_respects_multiple_choice_and_orphan_pairs():
@@ -67,8 +68,11 @@ def test_mip_beats_or_matches_greedy_and_never_exceeds_budget():
     assert mip_cost <= budget + 1e-6
     assert gr_cost <= budget + 1e-6
     assert mip_ben >= gr_ben - 1e-6
-    # Multiple-choice: each crossing appears at most once in chosen dict
-    assert len(mip_ch) <= n
+    # Verify multiple-choice constraint (sum x_{i,k} <= 1) via exact cost & benefit conservation:
+    # if MIP selected two options for one crossing, mip_cost/mip_ben would exceed chosen dict sums.
+    opt_map = {(i, c): (cost, ben) for i, c, cost, ben in opts}
+    assert mip_cost == pytest.approx(sum(opt_map[(i, c)][0] for i, c in mip_ch.items()))
+    assert mip_ben == pytest.approx(sum(opt_map[(i, c)][1] for i, c in mip_ch.items()))
 
 
 def test_calibration_and_usdot_hazard_score_are_clean():
@@ -175,3 +179,89 @@ def test_directed_chain_closure_guard_and_edge_cases():
     # Hazard-ranked gates baseline selects highest-ranked eligible crossing within budget
     ch_b, cost_b, _ = allocator.solve_rank_gates_baseline(np.array([1.0, 5.0, 2.0]), opts, 600.0)
     assert ch_b == {1: "gates_passive"} and cost_b <= 600.0 + 1e-6
+
+
+def test_greedy_orphan_fallback_and_mip_prefilter_and_zero_benefit():
+    # Regression 1: greedy must fall back to non-closure engineering upgrade when closure is blocked
+    opts = [
+        (0, "closure", 100.0, 20.0),
+        (1, "closure", 100.0, 10.0),
+        (1, "gates_passive", 400.0, 12.0),
+        (1, "fls", 250.0, 8.0),
+    ]
+    gr_ch, gr_cost, gr_ben = allocator.solve_mckp_greedy(opts, 500.0, [(0, 1)])
+    assert gr_ch == {0: "closure", 1: "gates_passive"}
+    assert gr_cost == pytest.approx(500.0) and gr_ben == pytest.approx(32.0)
+
+    # Regression 2: MIP must not crash when all options have ben <= 0
+    assert allocator.solve_mckp_mip([(0, "fls", 100.0, 0.0)], 500.0) == ({}, 0.0, 0.0)
+
+    # Regression 3: MIP pre-filter must keep cheaper filler items to hit exact knapsack optimum
+    many_opts = [(i, "fls", 100.0, 10.0) for i in range(2000)] + [(2000, "closure", 50.0, 4.9)]
+    mip_ch, mip_cost, mip_ben = allocator.solve_mckp_mip(many_opts, 150.0)
+    assert mip_cost == pytest.approx(150.0) and mip_ben == pytest.approx(14.9)
+    assert mip_ch.get(2000) == "closure"
+
+    # Regression 4: sparse_multinomial_bootstrap matches mean, handles zero vectors, and returns float64
+    rng = np.random.default_rng(99)
+    v = np.zeros(5000)
+    v[[10, 500, 4999]] = [2.0, -1.0, 4.0]
+    v_int = np.zeros(5000, dtype=np.int64)
+    v_int[[10, 500]] = [3, 1]
+    draws = allocator.sparse_multinomial_bootstrap(rng, [v, np.zeros(5000), v_int], 5000, B=400)
+    assert float(np.mean(draws[0])) == pytest.approx(5.0, abs=0.6)
+    assert np.all(draws[1] == 0.0)
+    assert all(d.dtype == np.float64 for d in draws)
+
+
+def test_mip_prefilter_bucket_fillers_and_greedy_orphan_upgrade_fallback():
+    # Regression 5: MIP pre-filter must not drop optimal intermediate-cost filler when a cheaper
+    # item (closure=50) already sits in the top-2000 pool alongside fls=100 items
+    opts = (
+        [(0, "closure", 50.0, 10.0)]
+        + [(i, "fls", 100.0, 10.0) for i in range(1, 2000)]
+        + [(2000, "preemption", 75.0, 7.4)]
+    )
+    mip_ch, mip_cost, mip_ben = allocator.solve_mckp_mip(opts, 125.0)
+    assert mip_ch == {0: "closure", 2000: "preemption"}
+    assert mip_cost == pytest.approx(125.0)
+    assert mip_ben == pytest.approx(17.4)
+
+    # Regression 6: greedy orphan fallback must still upgrade from an already-chosen non-closure
+    # option (e.g. preemption -> gates_4q) when preemption -> attempt:gates_4q is blocked
+    opts_upg = [
+        (0, "attempt:gates_4q", 250.0, 20.0),
+        (1, "preemption", 200.0, 12.0),
+        (1, "attempt:gates_4q", 350.0, 21.0),   # higher eff than gates_4q, blocked by partner 0
+        (1, "gates_4q", 450.0, 20.0),           # dominated on full hull, valid non-closure upgrade
+    ]
+    gr_ch, gr_cost, gr_ben = allocator.solve_mckp_greedy(opts_upg, 700.0, [(0, 1)])
+    assert gr_ch == {0: "attempt:gates_4q", 1: "gates_4q"}
+    assert gr_cost == pytest.approx(700.0)
+    assert gr_ben == pytest.approx(40.0)
+
+
+def test_contracts_align_with_persisted_payload_keys():
+    import ast
+    from pathlib import Path
+    from railmetry import contracts, feasibility
+
+    def _dict_keys_in_func(module_path: str, func_name: str, var_name: str) -> set[str]:
+        tree = ast.parse(Path(module_path).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == func_name:
+                for stmt in ast.walk(node):
+                    if isinstance(stmt, ast.Assign):
+                        if any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets):
+                            if isinstance(stmt.value, ast.Dict):
+                                return {k.value for k in stmt.value.keys if isinstance(k, ast.Constant)}
+        raise AssertionError(f"{var_name} dict literal not found in {func_name}")
+
+    alloc_keys = _dict_keys_in_func(allocator.__file__, "run_allocator", "summary")
+    assert set(contracts.AllocatorRunMetrics.__annotations__) == alloc_keys
+
+    rolling_keys = _dict_keys_in_func(allocator.__file__, "run_rolling_backtest", "payload")
+    assert set(contracts.RollingBacktestMetrics.__annotations__) == rolling_keys
+
+    feas_keys = _dict_keys_in_func(feasibility.__file__, "run_closure_feasibility", "payload")
+    assert set(contracts.ClosureFeasibilityMetrics.__annotations__) == feas_keys

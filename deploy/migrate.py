@@ -20,11 +20,13 @@ import argparse
 import hashlib
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import load_publish_env as _load_publish_env, pg_bin as _pg_bin
 
 ADVISORY_LOCK_KEY = 74110022
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -51,14 +53,10 @@ class Target:
     db_user: str = "railmetry"
 
     def _psql_bin(self) -> str:
-        for candidate in (
-            shutil.which("psql"),
-            "/opt/homebrew/opt/postgresql@18/bin/psql",
-            "/usr/local/opt/postgresql@18/bin/psql",
-        ):
-            if candidate and Path(candidate).exists():
-                return candidate
-        raise MigrationError("psql not found on PATH (or /opt/homebrew/opt/postgresql@18/bin/psql)")
+        try:
+            return _pg_bin("psql")
+        except RuntimeError as exc:
+            raise MigrationError(str(exc)) from exc
 
     def run_sql(self, sql: str, *, tuples_only: bool = False) -> str:
         psql_flags = ["-v", "ON_ERROR_STOP=1", "-X", "-q"]
@@ -110,24 +108,17 @@ def ensure_tracking_table(target: Target) -> None:
 
 
 def fetch_applied(target: Target) -> dict[str, tuple[str, str | None]]:
-    """Return {migration_name: (applied_at, sha256_or_none)}. Read-only and legacy-safe."""
-    exists = target.run_sql(
-        "SELECT to_regclass('public.schema_migrations') IS NOT NULL;",
-        tuples_only=True,
-    ).strip()
-    if exists != "t":
-        return {}
-    has_sha = target.run_sql(
-        "SELECT EXISTS ("
-        "  SELECT 1 FROM information_schema.columns "
-        "  WHERE table_schema='public' AND table_name='schema_migrations' AND column_name='sha256'"
-        ");",
-        tuples_only=True,
-    ).strip() == "t"
-    sha_expr = "COALESCE(sha256, '')" if has_sha else "''"
+    """Return {migration_name: (applied_at, sha256_or_none)} in a single psql roundtrip."""
     out = target.run_sql(
-        f"SELECT name, to_char(applied_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS\"Z\"'), "
-        f"{sha_expr} FROM public.schema_migrations ORDER BY name;",
+        """
+        SELECT CASE
+            WHEN to_regclass('public.schema_migrations') IS NULL
+            THEN 'SELECT NULL WHERE false;'
+            ELSE 'SELECT name, to_char(applied_at AT TIME ZONE ''UTC'', ''YYYY-MM-DD HH24:MI:SS"Z"''), '
+                 || 'COALESCE(to_jsonb(sm)->>''sha256'', '''') '
+                 || 'FROM public.schema_migrations sm ORDER BY name;'
+        END \\gexec
+        """,
         tuples_only=True,
     )
     applied: dict[str, tuple[str, str | None]] = {}
@@ -245,21 +236,6 @@ def print_status(migrations: list[Path], targets: list[Target]) -> None:
                 else:
                     cols.append(ts)
         print(fmt.format(*cols))
-
-
-def _load_publish_env() -> dict[str, str]:
-    """Read key=value defaults from gitignored deploy/publish.env without overriding os.environ."""
-    env_file = Path(__file__).resolve().parent / "publish.env"
-    vals: dict[str, str] = {}
-    if not env_file.is_file():
-        return vals
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or "=" not in s:
-            continue
-        k, v = s.split("=", 1)
-        vals[k.strip()] = v.strip().strip('"').strip("'")
-    return vals
 
 
 def build_parser() -> argparse.ArgumentParser:

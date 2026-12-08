@@ -40,16 +40,94 @@ filed_long <- bind_rows(
   transmute(filed, railroad_mark, period_start, measure = "average_train_speed", value = system_speed_mph),
   transmute(filed, railroad_mark, period_start, measure = "average_terminal_dwell_time", value = system_dwell_hours))
 series <- expand.grid(railroad_mark = rrs, measure = measures, stringsAsFactors = FALSE)
-runs <- lapply(seq_len(nrow(series)), function(i) {
-  key <- series[i, ]
-  known <- filter(filed_long, railroad_mark == key$railroad_mark, measure == key$measure) |>
-    arrange(period_start)
-  actual <- filter(now, railroad_mark == key$railroad_mark, measure == key$measure)
-  bt <- rk_backtest_forecasts(known, actual)
-  list(key = key, known = known, actual = actual,
-       forecasts = cbind(key, bt$forecasts, row.names = NULL), flags = bt$flags)
-})
-fc <- bind_rows(lapply(runs, `[[`, "forecasts"))
+
+# Fast path: load persisted incremental service backtest from mart.service_backtest_* (<0.3s)
+# when available and up to date; fall back to parallel in-render computation (~10s vs 94s serial).
+con_bt <- rk_connect()
+has_bt_tbl <- DBI::dbGetQuery(con_bt, "SELECT to_regclass('mart.service_backtest_forecasts') IS NOT NULL AS ok")$ok[1]
+persisted_fc <- if (isTRUE(has_bt_tbl)) {
+  DBI::dbGetQuery(con_bt, "SELECT * FROM mart.service_backtest_forecasts")
+} else {
+  data.frame()
+}
+persisted_fl <- if (isTRUE(has_bt_tbl) && nrow(persisted_fc) > 0) {
+  DBI::dbGetQuery(con_bt, "SELECT * FROM mart.service_backtest_flags")
+} else {
+  data.frame()
+}
+DBI::dbDisconnect(con_bt)
+
+expected_pairs <- filed_long |>
+  filter(railroad_mark %in% rrs, measure %in% measures, !is.na(value), !is.na(period_start)) |>
+  group_by(railroad_mark, measure) |>
+  summarise(filed_max = max(as.Date(period_start)), .groups = "drop")
+
+use_persisted <- FALSE
+if (nrow(persisted_fc) > 0 && nrow(persisted_fl) > 0 && nrow(expected_pairs) > 0) {
+  fc_pairs <- persisted_fc |>
+    filter(railroad_mark %in% rrs, measure %in% measures) |>
+    group_by(railroad_mark, measure) |>
+    summarise(fc_max = max(as.Date(origin)), .groups = "drop")
+  fl_pairs <- persisted_fl |>
+    filter(railroad_mark %in% rrs, measure %in% measures) |>
+    group_by(railroad_mark, measure) |>
+    summarise(fl_max = max(as.Date(period_start)), .groups = "drop")
+  chk <- expected_pairs |>
+    left_join(fc_pairs, by = c("railroad_mark", "measure")) |>
+    left_join(fl_pairs, by = c("railroad_mark", "measure"))
+  use_persisted <- !any(is.na(chk$fc_max)) && !any(is.na(chk$fl_max)) &&
+    all(chk$fc_max >= chk$filed_max) && all(chk$fl_max >= chk$filed_max)
+}
+
+if (use_persisted) {
+  fc <- persisted_fc |>
+    filter(railroad_mark %in% rrs, measure %in% measures) |>
+    mutate(origin = as.Date(origin))
+  runs <- lapply(seq_len(nrow(series)), function(i) {
+    key <- series[i, ]
+    known <- filter(filed_long, railroad_mark == key$railroad_mark, measure == key$measure) |> arrange(period_start)
+    actual <- filter(now, railroad_mark == key$railroad_mark, measure == key$measure)
+    fl <- persisted_fl |>
+      filter(railroad_mark == key$railroad_mark, measure == key$measure) |>
+      mutate(period_start = as.Date(period_start)) |>
+      arrange(period_start)
+    list(key = key, known = known, actual = actual, flags = fl)
+  })
+} else {
+  dc <- parallel::detectCores(logical = TRUE)
+  if (is.na(dc)) dc <- 1L
+  n_cores <- max(1L, min(nrow(series), dc - 1L, 8L))
+  run_one <- function(i) {
+    key <- series[i, ]
+    known <- filter(filed_long, railroad_mark == key$railroad_mark, measure == key$measure) |>
+      arrange(period_start)
+    actual <- filter(now, railroad_mark == key$railroad_mark, measure == key$measure)
+    bt <- rk_backtest_forecasts(known, actual)
+    list(key = key, known = known, actual = actual,
+         forecasts = cbind(key, bt$forecasts, row.names = NULL), flags = bt$flags)
+  }
+  runs <- if (.Platform$OS.type == "unix" && n_cores > 1L) {
+    parallel::mclapply(seq_len(nrow(series)), run_one, mc.cores = n_cores)
+  } else {
+    lapply(seq_len(nrow(series)), run_one)
+  }
+  failed <- vapply(runs, function(x) is.null(x) || inherits(x, "try-error"), logical(1))
+  if (any(failed)) {
+    msgs <- vapply(which(failed), function(idx) {
+      x <- runs[[idx]]
+      lbl <- paste0(series$railroad_mark[idx], "/", series$measure[idx])
+      if (is.null(x)) {
+        sprintf("%s: worker returned NULL (likely killed or crashed)", lbl)
+      } else {
+        cond <- attr(x, "condition")
+        msg <- if (!is.null(cond)) conditionMessage(cond) else as.character(x)[1]
+        sprintf("%s: %s", lbl, trimws(msg))
+      }
+    }, character(1))
+    stop("Service backtest worker(s) failed:\n", paste(msgs, collapse = "\n"))
+  }
+  fc <- bind_rows(lapply(runs, `[[`, "forecasts"))
+}
 scores <- rk_score_forecasts(fc, by = "measure")
 ```
 

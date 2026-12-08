@@ -15,26 +15,35 @@
 #' @return list(history = tibble with trend/seasonal/remainder/anomaly, forecast = tibble)
 #' @export
 rk_pulse <- function(df, k = 3.5, h = 8) {
+  df <- df[!is.na(df$value) & !is.na(df$period_start), ]
   df <- df[order(df$period_start), ]
-  df <- df[!is.na(df$value), ]
+  df <- df[!duplicated(df$period_start), ]
   stopifnot(nrow(df) >= 104)                      # need two full years for annual seasonality
   # Reindex to a regular weekly grid, linearly interpolating a few missing weeks.
   grid <- seq(min(df$period_start), max(df$period_start), by = "7 days")
+  stopifnot(length(grid) >= 104)
   # Reporting weeks can drift by a day (e.g. Saturday vs Friday starts): snap to nearest grid week.
-  idx <- vapply(df$period_start, function(d) which.min(abs(as.numeric(grid - d))), integer(1))
+  g0 <- as.numeric(grid[1])
+  idx <- pmin(pmax(as.integer(ceiling((as.numeric(df$period_start) - g0 - 3.5) / 7)) + 1L, 1L),
+              length(grid))
   v <- rep(NA_real_, length(grid)); v[idx] <- df$value
   n_missing <- sum(is.na(v))
   v <- stats::approx(seq_along(v), v, seq_along(v), rule = 2)$y
   y <- stats::ts(v, frequency = 52)
   fit <- stats::stl(y, s.window = "periodic", robust = TRUE)
   rem <- as.numeric(fit$time.series[, "remainder"])
-  robust_sd <- 1.4826 * stats::mad(rem)
-  z <- (rem - stats::median(rem)) / robust_sd
+  # stats::mad() already applies constant = 1.4826 for Gaussian SD consistency.
+  robust_sd <- stats::mad(rem)
+  z <- if (is.na(robust_sd) || robust_sd == 0) {
+    rep(NA_real_, length(rem))
+  } else {
+    (rem - stats::median(rem)) / robust_sd
+  }
   history <- data.frame(
     period_start = grid, value = as.numeric(y),
     trend = as.numeric(fit$time.series[, "trend"]),
     seasonal = as.numeric(fit$time.series[, "seasonal"]),
-    remainder = rem, z = z, anomaly = abs(z) > k)
+    remainder = rem, z = z, anomaly = !is.na(z) & abs(z) > k)
   fc <- forecast::stlf(y, h = h, method = "ets", level = c(80, 95))
   forecast <- data.frame(
     period_start = max(grid) + 7 * seq_len(h),

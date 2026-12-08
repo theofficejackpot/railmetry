@@ -3,18 +3,30 @@
 # Median of the `weeks` before each row; NA unless at least `min_n` of them were reported.
 trailing_median <- function(df, weeks = 52, min_n = 40) {
   d <- as.numeric(df$period_start)
-  vapply(seq_along(d), function(i) {
-    w <- df$value[d < d[i] - 3 & d >= d[i] - 7 * weeks - 3]
-    if (length(w) >= min_n) stats::median(w) else NA_real_
+  n <- length(d)
+  if (!n) return(numeric(0))
+  v <- as.numeric(df$value)
+  lo <- findInterval(d - 7 * weeks - 3 - 1e-9, d) + 1L
+  hi <- findInterval(d - 3 - 1e-9, d)
+  vapply(seq_len(n), function(i) {
+    if (hi[i] - lo[i] + 1L >= min_n) stats::median(v[lo[i]:hi[i]]) else NA_real_
   }, numeric(1))
 }
 
 # Trailing quantile of the `weeks` before each row; NA unless at least `min_n` were reported.
 trailing_quantile <- function(df, prob, weeks = 52, min_n = 40) {
   d <- as.numeric(df$period_start)
-  vapply(seq_along(d), function(i) {
-    w <- df$value[d < d[i] - 3 & d >= d[i] - 7 * weeks - 3]
-    if (length(w) >= min_n) as.numeric(stats::quantile(w, probs = prob, names = FALSE)) else NA_real_
+  n <- length(d)
+  if (!n) return(numeric(0))
+  v <- as.numeric(df$value)
+  lo <- findInterval(d - 7 * weeks - 3 - 1e-9, d) + 1L
+  hi <- findInterval(d - 3 - 1e-9, d)
+  vapply(seq_len(n), function(i) {
+    if (hi[i] - lo[i] + 1L >= min_n) {
+      as.numeric(stats::quantile(v[lo[i]:hi[i]], probs = prob, names = FALSE))
+    } else {
+      NA_real_
+    }
   }, numeric(1))
 }
 
@@ -37,7 +49,7 @@ rk_episodes <- function(df, start = 0.20, end = 0.05, max_weeks = 52) {
   out <- list()
   i <- 1
   while (i < n) {
-    high <- !is.na(base[i]) && all(df$value[i:(i + 1)] >= base[i] * (1 + start))
+    high <- !is.na(base[i]) && base[i] > 0 && all(df$value[i:(i + 1)] >= base[i] * (1 + start))
     if (!high) { i <- i + 1; next }
     level <- base[i]
     deadline <- df$period_start[i] + 7 * max_weeks
@@ -86,7 +98,8 @@ rk_episodes <- function(df, start = 0.20, end = 0.05, max_weeks = 52) {
 #' @param window lookback / follow-up window in weeks
 #' @param quantile optional trailing 52-week tail probability in `(0, 1)` (e.g. `0.90`)
 #' @param end_date optional Date for right-censoring forward-looking precision (defaults to last
-#'   indicator date; fired weeks after `end_date - 7 * window` are excluded)
+#'   indicator date; fired weeks after `end_date - 7 * window - 3` are excluded so the full
+#'   `+ 7 * window + 3` follow-up window is observable)
 #' @return list(onsets = data.frame(onset, elevated, lead_weeks), base_rate = number,
 #'   precision = number, n_fired = integer, n_hits = integer)
 #' @export
@@ -95,7 +108,9 @@ rk_precursor <- function(indicator, onsets, threshold = 0.10, direction = c("up"
   direction <- match.arg(direction)
   df <- tidy_series(indicator)
   if (is.null(quantile)) {
-    change <- df$value / trailing_median(df) - 1
+    base <- trailing_median(df)
+    base <- ifelse(!is.na(base) & base > 0, base, NA_real_)
+    change <- df$value / base - 1
     if (direction == "down") change <- -change
     valid <- !is.na(change)
     elevated <- valid & change >= threshold
@@ -119,7 +134,8 @@ rk_precursor <- function(indicator, onsets, threshold = 0.10, direction = c("up"
   every_week <- vapply(d[valid], function(day) before(day)[1], numeric(1))
 
   end_d <- if (is.null(end_date)) max(d) else as.numeric(as.Date(end_date))
-  fired_days <- d[elevated & d <= end_d - 7 * window + 3]
+  # Follow-up window runs to day + 7*window + 3, so require day + 7*window + 3 <= end_d.
+  fired_days <- d[elevated & d <= end_d - 7 * window - 3]
   n_fired <- length(fired_days)
   hits <- if (n_fired > 0L) {
     vapply(fired_days, function(day) any(onset_d > day + 3 & onset_d <= day + 7 * window + 3),
