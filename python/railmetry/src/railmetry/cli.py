@@ -39,7 +39,7 @@ def main(argv=None) -> None:
     sub.add_parser("run-allocator", help="run crossing safety capital allocator (HiGHS MIP + EB + MC stability)")
     rb = sub.add_parser("run-rolling-backtest", help="run 16-yr multi-origin and 10-yr allocator backtests")
     rb.add_argument("--manifest", required=True, help="manifest.json written by r/railmetry/scripts/fit_rolling_origins.R")
-    sub.add_parser("run-feasibility", help="fit leak-free closure feasibility model and Pareto trade-off curve")
+    sub.add_parser("run-feasibility", help="fit historical closure propensity, two-stage MIP, and dollar incentive gap")
     sub.add_parser("status", help="show last refresh per source")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -173,16 +173,28 @@ def main(argv=None) -> None:
             s = feasibility.run_closure_feasibility(conn)
             print(f"Persisted closure_feasibility_v1 run_id={s['run_id']} "
                   f"(AUC train={s['auc_train']:.3f}, test_all={s['auc_test_all']:.3f}, test_elig={s['auc_test_eligible']:.3f})")
-            print("\n=== Top Closure-Likelihood Drivers (Odds Ratios, 2015-2021) ===")
+            print("\n=== Top Historical Closure-Propensity Drivers (2015-2021) ===")
             for r in s["odds_ratios"][:10]:
-                print(f"  {r['label']:42s} | OR={r['odds_ratio']:6.3f} | std={r['std_effect']:+.3f}")
-            print("\n=== Held-Out 2022-2025 Closure Rate by Feasibility Quintile (Eligible Pool) ===")
+                print(f"  {r['label']:34s} | {r['unit']:32s} | OR={r['odds_ratio']:5.2f} | std={r['std_effect']:+.3f}")
+            print("\n=== Held-Out 2022-2025 Closure Rate by Propensity Quintile (Eligible Pool) ===")
             for q in s["quintiles_eligible"]:
                 print(f"  {q['label']:14s} | n={q['n']:5d} | closed={q['closed_actual']:3d} ({q['obs_rate_pct']:5.2f}%, {q['lift_vs_avg']:.2f}x avg)")
-            print(f"\n=== Safety vs. Feasibility Pareto Curve ($100M, HazRank={s['bt_haz_baseline']:.1f}) ===")
+            print(f"\n=== Safety vs. Historical Closure Propensity ($100M, HazRank={s['bt_haz_baseline']:.1f}) ===")
             for p in [*s["pareto_curve"], *s["weighted_models"]]:
-                print(f"  {p['label']:52s} | cl={p['closures']:3d} | BT={p['bt_net']:5.1f} ({p['gain_vs_haz_pct']:+5.1f}%, CI [{p['boot_lo']:+5.1f},{p['boot_hi']:+5.1f}]) "
+                extra = f" (exp_cl={p['expected_closures']:.1f})" if p.get("kind") == "two_stage" else ""
+                print(f"  {p['label']:54s} | cl={p['closures']:3d}{extra:15s} | BT={p['bt_net']:5.1f} ({p['gain_vs_haz_pct']:+5.1f}%, CI [{p['boot_lo']:+5.1f},{p['boot_hi']:+5.1f}]) "
                       f"| mean_pct={p['mean_feas_percentile']:5.1f} | real_22_25_cl={p['real_2022_2025_closed']:2d} ({p['real_2022_2025_close_rate_pct']:4.2f}%, {p['real_close_lift_vs_elig']:.2f}x)")
+            v = s["valuation"]
+            g = s["policy_gap"]
+            print(f"\n=== USDOT 2024 Dollar Valuation (Uniform ${v['cost_per_collision_m']:.2f}M/collision; VSL-only ${v['cost_per_collision_vsl_only_m']:.2f}M) ===")
+            for sb in v["by_speed_band"]:
+                print(f"  Speed {sb['speed_band']:9s} (n={sb['n_incidents']:4d}): ${sb['cost_per_collision_m']:.2f}M [${sb['cost_ci_lo_m']:.2f}M, ${sb['cost_ci_hi_m']:.2f}M] (killed={sb['mean_killed']:.4f}, inj={sb['mean_injured']:.4f})")
+            print(f"  Unconstrained vs. Propensity-Weighted gap: {g['gap_uncon_vs_prop_weighted']:.1f} collisions = ${g['gap_uncon_vs_prop_weighted_usd_m']:.1f}M uniform | ${g['gap_uncon_vs_prop_weighted_speed_usd_m']:.1f}M (joint 95% CI [${g['gap_uncon_vs_prop_weighted_joint_ci_lo_m']:.1f}M, ${g['gap_uncon_vs_prop_weighted_joint_ci_hi_m']:.1f}M]) speed-adjusted (~${g['usd_per_hard_closure_k']:,}K [${g['usd_per_hard_closure_ci_lo_k']:,}K, ${g['usd_per_hard_closure_ci_hi_k']:,}K] per hard closure)")
+            print(f"  Unconstrained vs. Easiest-25% gap:         {g['gap_uncon_vs_easiest25']:.1f} collisions = ${g['gap_uncon_vs_easiest25_usd_m']:.1f}M uniform | ${g['gap_uncon_vs_easiest25_speed_usd_m']:.1f}M (joint 95% CI [${g['gap_uncon_vs_easiest25_joint_ci_lo_m']:.1f}M, ${g['gap_uncon_vs_easiest25_joint_ci_hi_m']:.1f}M]) speed-adjusted")
+            sv = s["severity_objective_variant"]
+            print(f"\n=== Severity-Weighted (Dollar / Lives-Saved) MIP Variant ($100M) ===")
+            print(f"  Overlap with collision-count MIP: {sv['crossing_overlap_with_col_mip_pct']:.1f}% | Mean timetable speed: {sv['sev_mip_mean_speed_mph']:.1f} mph vs. {sv['col_mip_mean_speed_mph']:.1f} mph")
+            print(f"  2022-2025 avoided crash dollars:  ${sv['bt_usd_speed_m']:.1f}M vs. ${sv['col_mip_bt_usd_speed_m']:.1f}M collision-MIP ({sv['usd_gain_vs_col_mip_pct']:+.1f}%, joint CI [${sv['usd_gain_vs_col_joint_lo_m']:+.1f}M, ${sv['usd_gain_vs_col_joint_hi_m']:+.1f}M]) vs. ${sv['bt_haz_usd_speed_m']:.1f}M HazRank ({sv['usd_gain_vs_haz_pct']:+.1f}%, joint CI [{sv['usd_gain_vs_haz_joint_pct_lo']:+.1f}%, {sv['usd_gain_vs_haz_joint_pct_hi']:+.1f}%])")
         elif a.cmd == "status":
             q = ("SELECT DISTINCT ON (source) source,status,row_count,left(source_version,40),fetched_at,detail "
                  "FROM public.refresh_log ORDER BY source, id DESC")

@@ -1,10 +1,13 @@
-"""Leak-free crossing closure-feasibility model and safety-vs.-feasibility Pareto frontier.
+"""Leak-free historical closure-propensity model, two-stage closure-attempt MIP,
+safety-vs.-propensity Pareto frontier, and USDOT dollar valuation of the incentive gap.
 
-Fits an L2-regularized logistic regression predicting real-world crossing closure probability
+Fits an L2-regularized logistic regression predicting historical crossing closure propensity
 from strictly point-in-time structural features (2014-12-31 open public at-grade crossings ->
-actually closed by 2021-12-31), validates out-of-sample on 2021-12-31 -> 2025-12-31 actual
-closures, and sweeps closure-feasibility constraints + feasibility-weighted objectives inside
-the exact diverted-traffic HiGHS MIP allocator ($100M lifecycle budget).
+actually closed by 2021-12-31), validates out-of-sample on exact 2021-12-31 -> 2025-12-31
+closures, evaluates a realistic two-stage closure-attempt decision (attempt closure; if
+negotiations fail, fall back to the crossing's best engineering device upgrade), and converts
+the safety gap between propensity-weighted and unconstrained closures into USDOT societal crash
+costs using empirical FRA Form 57 fatality and injury rates.
 """
 from __future__ import annotations
 
@@ -21,21 +24,28 @@ from railmetry.sources.base import NotReady
 
 log = logging.getLogger("railmetry")
 
-FEATURE_LABELS: dict[str, str] = {
-    "log_aadt": "log(1 + AADT) [higher traffic]",
-    "log_trains": "log(1 + trains/day)",
-    "log_alt_dist": "log(1 + miles to nearest alternate)",
-    "alt_is_grade_sep": "Nearest alternate is overpass/underpass",
-    "log_tracks": "log(1 + main tracks)",
-    "traffic_lanes": "Highway traffic lanes",
-    "unpaved": "Unpaved road surface",
-    "hwy_near_no": "No nearby highway intersection",
-    "wd_passive": "Passive warning (vs. gated)",
-    "wd_fls": "Flashing lights only (vs. gated)",
-    "dev_open_space": "Land use: Open Space (vs. Residential)",
-    "dev_industrial": "Land use: Industrial (vs. Residential)",
-    "dev_commercial": "Land use: Commercial (vs. Residential)",
-    "dev_institutional": "Land use: Institutional (vs. Residential)",
+# USDOT Departmental Guidance on Valuation of a Statistical Life (2024 USD: $13.7M).
+# Conservative non-fatal injury floor: 0.015 * VSL (~$205.5K, between USDOT MAIS-1 and MAIS-2).
+USDOT_VSL_2024_M = 13.7
+USDOT_INJURY_CONSERVATIVE_M = 0.015 * USDOT_VSL_2024_M
+DEFAULT_ATTEMPT_COST_K = 20.0   # outreach / engineering study / negotiation attempt cost ($K)
+
+FEATURE_SPEC: dict[str, tuple[str, str, float]] = {
+    # feature -> (display label, human unit description, delta in raw feature units for interpretable OR)
+    "wd_passive": ("Passive warning (vs. gated)", "vs. gated crossing", 1.0),
+    "wd_fls": ("Flashing lights only (vs. gated)", "vs. gated crossing", 1.0),
+    "log_alt_dist": ("Detour distance to nearest alternate", "per +1 mi detour (from 0.25 mi)", float(np.log1p(1.25) - np.log1p(0.25))),
+    "log_tracks": ("Track count", "2 main tracks vs. 1 track", float(np.log1p(2.0) - np.log1p(1.0))),
+    "log_trains": ("Train volume", "per +10 trains/day (from 5/day)", float(np.log1p(15.0) - np.log1p(5.0))),
+    "log_aadt": ("Highway traffic (AADT)", "per 2x AADT", float(np.log(2.0))),
+    "alt_is_grade_sep": ("Overpass/underpass alternate", "grade-separated vs. at-grade", 1.0),
+    "unpaved": ("Unpaved road surface", "unpaved vs. paved", 1.0),
+    "hwy_near_no": ("No nearby highway intersection", "no vs. yes", 1.0),
+    "traffic_lanes": ("Highway traffic lanes", "per +1 lane", 1.0),
+    "dev_industrial": ("Land use: Industrial", "vs. Residential", 1.0),
+    "dev_commercial": ("Land use: Commercial", "vs. Residential", 1.0),
+    "dev_open_space": ("Land use: Open Space", "vs. Residential", 1.0),
+    "dev_institutional": ("Land use: Institutional", "vs. Residential", 1.0),
 }
 
 
@@ -241,7 +251,8 @@ def _load_snapshot_for_feasibility(conn: psycopg.Connection, as_of: str, end_dat
             a.crossing_id, a.latitude, a.longitude,
             a.aadt, a.trains_per_day, a.main_tracks, a.traffic_lanes,
             a.highway_paved, a.highway_near, a.wd_code, a.development_type,
-            (COALESCE(b.is_open, TRUE) = FALSE) AS closed_later
+            (COALESCE(b.is_open, TRUE) = FALSE) AS closed_later,
+            a.max_timetable_speed
         FROM mart.crossing_snapshots a
         LEFT JOIN end_open b USING (crossing_id)
         WHERE a.as_of_date = %s::date
@@ -267,6 +278,7 @@ def _load_snapshot_for_feasibility(conn: psycopg.Connection, as_of: str, end_dat
     wds = [r[9] or "Unknown" for r in rows]
     devs = [r[10] for r in rows]
     closed = np.array([1 if r[11] else 0 for r in rows], dtype=int)
+    max_speed = np.array([np.nan if r[12] is None else float(r[12]) for r in rows])
 
     X, names = build_feasibility_matrix(
         aadt, trains, alt_mi, alt_is_gs, tracks, lanes, paved, near, wds, devs,
@@ -274,9 +286,202 @@ def _load_snapshot_for_feasibility(conn: psycopg.Connection, as_of: str, end_dat
     return {
         "crossing_ids": [r[0] for r in rows],
         "lat": lat, "lon": lon, "alt_mi": alt_mi, "alt_idx": alt_idx, "alt_is_gs": alt_is_gs,
-        "aadt": aadt, "trains": trains, "wd_codes": wds, "hwy_near": near,
+        "aadt": aadt, "trains": trains, "max_speed": max_speed, "wd_codes": wds, "hwy_near": near,
         "X": X, "feature_names": names, "closed": closed,
     }
+
+
+def recalibrate_probabilities(
+    p: np.ndarray,
+    target_mean: float,
+    *,
+    mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Shift log-odds intercept so mean predicted probability (optionally over `mask`) matches `target_mean`."""
+    p_clip = np.clip(np.asarray(p, dtype=float), 1e-6, 1.0 - 1e-6)
+    target = float(np.clip(target_mean, 1e-5, 1.0 - 1e-5))
+    logits = np.log(p_clip / (1.0 - p_clip))
+    sub = logits[mask] if mask is not None else logits
+    lo, hi = -30.0, 30.0
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if float(np.mean(1.0 / (1.0 + np.exp(-np.clip(sub + mid, -30.0, 30.0))))) < target:
+            lo = mid
+        else:
+            hi = mid
+    shift = 0.5 * (lo + hi)
+    return 1.0 / (1.0 + np.exp(-np.clip(logits + shift, -30.0, 30.0)))
+
+
+def build_two_stage_options(
+    opts_full: list[tuple[int, str, float, float]],
+    p_close: np.ndarray,
+    *,
+    attempt_cost_k: float = DEFAULT_ATTEMPT_COST_K,
+) -> tuple[list[tuple[int, str, float, float]], dict[tuple[int, str], tuple[str | None, float]]]:
+    """Build MIP options where each closure-eligible crossing can choose a two-stage decision
+    (`attempt:<fb_code>`) instead of a guaranteed closure:
+      - Pay outreach/study cost `attempt_cost_k` to negotiate closure.
+      - With probability p_i, closure succeeds (cost = closure cost, benefit = net closure benefit).
+      - With probability (1 - p_i), negotiations fail and the agency falls back to device upgrade
+        `fb_code` on the same crossing.
+
+    Allows the MIP to pick the optimal fallback upgrade within each crossing's multiple-choice group.
+    Returns (options_two_stage, fallback_map) keyed by (crossing_idx, option_code).
+    """
+    eng_by_i: dict[int, list[tuple[str, float, float]]] = {}
+    close_by_i: dict[int, tuple[float, float]] = {}
+    out: list[tuple[int, str, float, float]] = []
+
+    for i, code, cost, ben in opts_full:
+        if code == "closure":
+            close_by_i[i] = (cost, ben)
+        else:
+            eng_by_i.setdefault(i, []).append((code, cost, ben))
+            out.append((i, code, cost, ben))
+
+    fallback_map: dict[tuple[int, str], tuple[str | None, float]] = {}
+    for i, (c_cl, b_cl) in close_by_i.items():
+        pi = float(np.clip(p_close[i], 0.0, 1.0))
+        engs = eng_by_i.get(i) or [(None, 0.0, 0.0)]
+        for fb_code, c_fb, b_fb in engs:
+            opt_code = f"attempt:{fb_code or 'none'}"
+            exp_cost = attempt_cost_k + pi * c_cl + (1.0 - pi) * c_fb
+            exp_ben = pi * b_cl + (1.0 - pi) * b_fb
+            if exp_ben > 0.0 and exp_cost > 0.0:
+                out.append((i, opt_code, exp_cost, exp_ben))
+                fallback_map[(i, opt_code)] = (fb_code, pi)
+
+    return out, fallback_map
+
+
+def _speed_band(speed: float) -> str:
+    if np.isnan(speed):
+        return "25-49 mph"
+    if speed < 25.0:
+        return "< 25 mph"
+    if speed < 50.0:
+        return "25-49 mph"
+    return "50+ mph"
+
+
+def _form57_crash_valuation(conn: psycopg.Connection, *, seed: int = 42, boot_b: int = 500) -> dict:
+    """Compute empirical FRA Form 57 fatalities & injuries per public at-grade collision—both
+    overall and by crossing Form 71 timetable speed band (fit strictly on 2015-2021)—with
+    bootstrap 95% CIs on each speed band, converted to USDOT 2024 societal crash costs
+    (VSL $13.7M + conservative injury floor $205.5K).
+    """
+    rows = conn.execute(
+        """
+        SELECT
+            CASE WHEN extract(year FROM i.incident_date)::int <= 2021 THEN '2015-2021' ELSE '2022-2025' END AS period,
+            count(*)::int AS n_inc,
+            sum(COALESCE(i.users_killed, 0))::int AS killed,
+            sum(COALESCE(i.users_injured, 0))::int AS injured
+        FROM clean.fra_crossing_incidents i
+        JOIN mart.crossing_snapshots s
+          ON s.crossing_id = i.crossing_id AND s.as_of_date = '2021-12-31'
+         AND s.is_open AND s.crossing_type = 'Public' AND s.crossing_position = 'At Grade'
+        WHERE extract(year FROM i.incident_date)::int BETWEEN 2015 AND 2025
+        GROUP BY 1 ORDER BY 1
+        """
+    ).fetchall()
+    by_p = {}
+    for p, n_inc, killed, injured in rows:
+        mk = killed / max(n_inc, 1)
+        mi = injured / max(n_inc, 1)
+        vsl_only = mk * USDOT_VSL_2024_M
+        with_inj = vsl_only + mi * USDOT_INJURY_CONSERVATIVE_M
+        by_p[p] = {
+            "n_incidents": int(n_inc),
+            "killed": int(killed),
+            "injured": int(injured),
+            "mean_killed": round(mk, 4),
+            "mean_injured": round(mi, 4),
+            "cost_per_collision_vsl_only_m": round(vsl_only, 3),
+            "cost_per_collision_m": round(with_inj, 3),
+        }
+
+    # Strictly pre-2022 (2015-2021) Form 71 timetable-speed-band incident costs with bootstrap CIs
+    inc_rows = conn.execute(
+        """
+        SELECT
+            CASE
+                WHEN s.max_timetable_speed IS NULL THEN '25-49 mph'
+                WHEN s.max_timetable_speed < 25 THEN '< 25 mph'
+                WHEN s.max_timetable_speed < 50 THEN '25-49 mph'
+                ELSE '50+ mph'
+            END AS speed_band,
+            COALESCE(i.users_killed, 0)::int AS killed,
+            COALESCE(i.users_injured, 0)::int AS injured
+        FROM clean.fra_crossing_incidents i
+        JOIN mart.crossing_snapshots s
+          ON s.crossing_id = i.crossing_id AND s.as_of_date = '2021-12-31'
+         AND s.is_open AND s.crossing_type = 'Public' AND s.crossing_position = 'At Grade'
+        WHERE extract(year FROM i.incident_date)::int BETWEEN 2015 AND 2021
+        """
+    ).fetchall()
+    band_k: dict[str, list[int]] = {"< 25 mph": [], "25-49 mph": [], "50+ mph": []}
+    band_u: dict[str, list[int]] = {"< 25 mph": [], "25-49 mph": [], "50+ mph": []}
+    for sb, k, u in inc_rows:
+        band_k[sb].append(k)
+        band_u[sb].append(u)
+
+    rng = np.random.default_rng(seed + 777)
+    by_speed: list[dict] = []
+    band_boot_draws: dict[str, np.ndarray] = {}
+    for sb in ("< 25 mph", "25-49 mph", "50+ mph"):
+        ka = np.array(band_k[sb], dtype=float)
+        ua = np.array(band_u[sb], dtype=float)
+        n_b = len(ka)
+        costs = ka * USDOT_VSL_2024_M + ua * USDOT_INJURY_CONSERVATIVE_M
+        pt = float(np.mean(costs)) if n_b else 0.0
+        draws = np.empty(boot_b, dtype=float)
+        if n_b:
+            idx_mat = rng.integers(0, n_b, size=(boot_b, n_b))
+            draws = np.mean(costs[idx_mat], axis=1)
+        else:
+            draws.fill(0.0)
+        band_boot_draws[sb] = draws
+        by_speed.append({
+            "speed_band": sb,
+            "n_incidents": int(n_b),
+            "mean_killed": round(float(np.mean(ka)) if n_b else 0.0, 4),
+            "mean_injured": round(float(np.mean(ua)) if n_b else 0.0, 4),
+            "cost_per_collision_vsl_only_m": round(float(np.mean(ka) * USDOT_VSL_2024_M) if n_b else 0.0, 3),
+            "cost_per_collision_m": round(pt, 3),
+            "cost_ci_lo_m": round(float(np.percentile(draws, 2.5)), 2),
+            "cost_ci_hi_m": round(float(np.percentile(draws, 97.5)), 2),
+        })
+
+    recent = by_p.get("2022-2025") or next(iter(by_p.values()))
+    return {
+        "usdot_vsl_2024_m": USDOT_VSL_2024_M,
+        "usdot_injury_floor_m": round(USDOT_INJURY_CONSERVATIVE_M, 4),
+        "cost_per_collision_m": recent["cost_per_collision_m"],
+        "cost_per_collision_vsl_only_m": recent["cost_per_collision_vsl_only_m"],
+        "by_period": by_p,
+        "by_speed_band": by_speed,
+        "_band_boot_draws": band_boot_draws,
+    }
+
+
+def _recent_pre2022_closure_rate(conn: psycopg.Connection) -> float:
+    """Leak-free pre-2022 4-year public at-grade closure rate (2017-12-31 -> 2021-12-31)."""
+    row = conn.execute(
+        """
+        SELECT
+            count(*)::int AS open_n,
+            count(*) FILTER (WHERE b.is_open = FALSE)::int AS closed_n
+        FROM mart.crossing_snapshots a
+        LEFT JOIN mart.crossing_snapshots b
+          ON b.crossing_id = a.crossing_id AND b.as_of_date = '2021-12-31'
+        WHERE a.as_of_date = '2017-12-31'
+          AND a.is_open AND a.crossing_type = 'Public' AND a.crossing_position = 'At Grade'
+          AND a.latitude IS NOT NULL AND a.longitude IS NOT NULL
+        """
+    ).fetchone()
+    return float(row[1]) / max(int(row[0]), 1)
 
 
 def _public_vs_private_closure_rates(conn: psycopg.Connection) -> list[dict]:
@@ -398,6 +603,60 @@ def run_closure_feasibility(
     bt_haz = allocator.eval_portfolio(haz_ch, y_test, point_cmfs, 1.0)
     v_haz = allocator.portfolio_crossing_vector(n, haz_ch, y_test, point_cmfs)
 
+    # 3b. Pre-2022 Form 71 timetable-speed-band USDOT crash cost per crossing (with bootstrap band draws)
+    valuation = _form57_crash_valuation(conn, seed=seed)
+    band_boot_draws = valuation.pop("_band_boot_draws")
+    speed_cost_map = {r["speed_band"]: r["cost_per_collision_m"] for r in valuation["by_speed_band"]}
+    default_cost_m = valuation["cost_per_collision_m"]
+    crossing_bands = [_speed_band(float(sp)) for sp in te["max_speed"]]
+    crossing_cost_m = np.array([speed_cost_map.get(sb, default_cost_m) for sb in crossing_bands], dtype=float)
+    bt_haz_usd_speed_m = float(np.dot(v_haz, crossing_cost_m))
+
+    # Joint 3-source uncertainty propagation (B = 500):
+    # In each draw, simultaneously resample crossings (multinomial), draw paired Triangular CMFs,
+    # and draw bootstrapped Form 71 timetable-speed-band crash costs.
+    joint_b = len(next(iter(band_boot_draws.values())))
+    j_rng = np.random.default_rng(seed + 9999)
+    joint_cmf_draws = [
+        {
+            code: (t.cmf if t.cmf_lo == t.cmf_hi else float(j_rng.triangular(t.cmf_lo, t.cmf, t.cmf_hi)))
+            for code, t in allocator.TREATMENTS.items()
+        }
+        for _ in range(joint_b)
+    ]
+    band_idx_arr = np.array([{"< 25 mph": 0, "25-49 mph": 1, "50+ mph": 2}[b] for b in crossing_bands], dtype=int)
+    band_cost_mat = np.column_stack([band_boot_draws["< 25 mph"], band_boot_draws["25-49 mph"], band_boot_draws["50+ mph"]])
+
+    def _joint_usd_diff_ci(
+        ch_a: dict[int, str],
+        ch_b: dict[int, str],
+        tag: str,
+    ) -> dict[str, float]:
+        import zlib
+        r_loc = np.random.default_rng(seed + 12000 + (zlib.crc32(tag.encode("utf-8")) % 100000))
+        diffs_usd = np.empty(joint_b, dtype=float)
+        pcts_usd = np.empty(joint_b, dtype=float)
+        for bi in range(joint_b):
+            cmf_d = joint_cmf_draws[bi]
+            c_vec = band_cost_mat[bi, band_idx_arr]
+            va = allocator.portfolio_crossing_vector(n, ch_a, y_test, cmf_d, spill_map) * c_vec
+            vb = allocator.portfolio_crossing_vector(n, ch_b, y_test, cmf_d, spill_map) * c_vec
+            wb = r_loc.multinomial(n, np.full(n, 1.0 / n))
+            sa = float(np.dot(wb, va))
+            sb_ = float(np.dot(wb, vb))
+            diffs_usd[bi] = sa - sb_
+            pcts_usd[bi] = 100.0 * (sa / max(sb_, 1e-9) - 1.0)
+        return {
+            "diff_lo_m": round(float(np.percentile(diffs_usd, 2.5)), 1),
+            "diff_hi_m": round(float(np.percentile(diffs_usd, 97.5)), 1),
+            "pct_lo": round(float(np.percentile(pcts_usd, 2.5)), 1),
+            "pct_hi": round(float(np.percentile(pcts_usd, 97.5)), 1),
+        }
+
+    # Track per-scenario crossing vectors & chosen sets for overlap & joint dollar-gap uncertainty
+    scenario_vecs: dict[str, np.ndarray] = {}
+    scenario_chosen: dict[str, dict[int, str]] = {}
+
     # Helper to solve, score on 2022-2025 actuals, and compute bootstrap CI + real-world closure rate
     def _eval_scenario(
         code_name: str,
@@ -412,26 +671,18 @@ def run_closure_feasibility(
         if gr_ben > mip_obj:
             ch, cost = gr_ch, gr_cost
 
-        # Always report TRUE unweighted net modeled PV & TRUE 2022-2025 realized net collisions prevented
         pvf = allocator.pv_factor()
         pv_net = allocator.eval_portfolio(ch, lam_eb, point_cmfs, pvf, spill_map)
         bt_net = allocator.eval_portfolio(ch, y_test, point_cmfs, 1.0, spill_map)
         bt_gross = allocator.eval_portfolio(ch, y_test, point_cmfs, 1.0, spill_map=None)
 
-        # Expected realized 2022-2025 collisions prevented if each closure succeeds with 4-yr P(close)
-        bt_feas_expected = 0.0
-        for i, c in ch.items():
-            if c == "closure":
-                alt_j, sf = spill_map.get(i, (-1, 0.0))
-                net_i = y_test[i] - (0.0 if alt_j < 0 else y_test[alt_j] * sf)
-                p_4yr = 1.0 - (max(1.0 - float(p_te[i]), 1e-9)) ** (4.0 / 7.0)
-                bt_feas_expected += p_4yr * net_i
-            else:
-                bt_feas_expected += y_test[i] * (1.0 - point_cmfs[c])
+        v_m = allocator.portfolio_crossing_vector(n, ch, y_test, point_cmfs, spill_map)
+        scenario_vecs[code_name] = v_m
+        scenario_chosen[code_name] = ch
+        bt_usd_speed_m = float(np.dot(v_m, crossing_cost_m))
 
         cl_idxs = [i for i, c in ch.items() if c == "closure"]
         n_cl = len(cl_idxs)
-        v_m = allocator.portfolio_crossing_vector(n, ch, y_test, point_cmfs, spill_map)
         diff = v_m - v_haz
         if n_cl == 0 or code_name == "min_pct_0":
             b_seed = seed + 1000 + int(budget_m)
@@ -442,6 +693,7 @@ def run_closure_feasibility(
         boots = np.array([float(np.dot(b_rng.multinomial(n, np.full(n, 1.0 / n)), diff)) for _ in range(500)])
         mean_p = float(np.mean(p_te[cl_idxs])) if n_cl else 0.0
         mean_pct = float(np.mean(elig_pct_rank[cl_idxs])) if n_cl else 100.0
+        mean_spd = float(np.nanmean(te["max_speed"][cl_idxs])) if n_cl and np.any(~np.isnan(te["max_speed"][cl_idxs])) else 0.0
         real_closed = int(np.sum(te["closed"][cl_idxs])) if n_cl else 0
         real_rate = 100.0 * real_closed / max(n_cl, 1) if n_cl else 0.0
         elig_base_rate = 100.0 * float(np.mean(te["closed"][elig_idxs]))
@@ -457,26 +709,28 @@ def run_closure_feasibility(
             "pv_net": round(pv_net, 1),
             "bt_gross": round(bt_gross, 1),
             "bt_net": round(bt_net, 1),
-            "bt_feas_expected": round(bt_feas_expected, 1),
+            "bt_usd_speed_m": round(bt_usd_speed_m, 1),
             "gain_vs_haz_pct": round(100.0 * (bt_net / max(bt_haz, 1e-9) - 1.0), 1),
+            "usd_gain_vs_haz_pct": round(100.0 * (bt_usd_speed_m / max(bt_haz_usd_speed_m, 1e-9) - 1.0), 1),
             "boot_lo": round(float(np.percentile(boots, 2.5)), 1),
             "boot_hi": round(float(np.percentile(boots, 97.5)), 1),
             "mean_pred_7yr_close_pct": round(100.0 * mean_p, 2),
             "mean_feas_percentile": round(mean_pct, 1),
+            "mean_closure_speed_mph": round(mean_spd, 1),
             "real_2022_2025_closed": real_closed,
             "real_2022_2025_close_rate_pct": round(real_rate, 2),
             "real_close_lift_vs_elig": round(real_rate / max(elig_base_rate, 1e-6), 2) if n_cl else 0.0,
         }
 
-    # 4. Pareto trade-off curve sweeping minimum closure-feasibility cutoff (from easiest-only to unconstrained)
+    # 4. Pareto trade-off curve sweeping minimum historical closure-propensity cutoff
     pareto_curve: list[dict] = []
     pareto_curve.append(_eval_scenario("no_closures", "Engineering upgrades only (no closures)", "threshold", opts_noc, [], 100.0))
 
     for min_pct, lbl in (
-        (90.0, "Easiest 10% of closure candidates only"),
-        (75.0, "Easiest 25% of closure candidates"),
-        (50.0, "Above-median feasibility (easiest 50%)"),
-        (25.0, "Top 75% feasibility (drop hardest 25%)"),
+        (90.0, "Top 10% closure propensity only"),
+        (75.0, "Top 25% closure propensity (easiest quartile)"),
+        (50.0, "Above-median closure propensity (top 50%)"),
+        (25.0, "Top 75% closure propensity (drop bottom 25%)"),
         (0.0,  "Unconstrained closures (all eligible)"),
     ):
         allowed = {int(i) for i in elig_idxs if elig_pct_rank[i] >= min_pct}
@@ -484,49 +738,207 @@ def run_closure_feasibility(
         pairs_t = [(a, b) for a, b in pairs_full if a in allowed and b in allowed]
         pareto_curve.append(_eval_scenario(f"min_pct_{int(min_pct)}", lbl, "threshold", opts_t, pairs_t, min_pct))
 
-    # 5. Feasibility-weighted MIP objectives:
-    #    (a) Relative feasibility-weighted: multiply closure benefit by (p_i / mean_p_elig) -> favors
-    #        both high-value AND achievable closures at neutral overall closure propensity.
-    #    (b) Literal expected-value weighted: multiply closure benefit by raw 7-yr P(closure) ->
-    #        reflects unincentivized probability that a closure negotiation succeeds.
+    # 5. Propensity-weighted MIP & Realistic Two-Stage Closure-Attempt Model:
+    #    - Recalibrated strictly to pre-2022 4-yr rate (2.87%, zero look-ahead),
+    #    - Half-rate sensitivity (1.43%, testing 2x closure slowdown without leaking 2022-2025),
+    #    - Active-outreach benchmark (25% mean conditional success rate if agency actively negotiates).
     opts_rel = [
         (i, c, cost, ben * (float(p_te[i]) / max(mean_p_elig, 1e-6))) if c == "closure" else (i, c, cost, ben)
         for i, c, cost, ben in opts_full
     ]
-    opts_raw = [
-        (i, c, cost, ben * float(p_te[i])) if c == "closure" else (i, c, cost, ben)
-        for i, c, cost, ben in opts_full
-    ]
-    weighted_models = [
-        _eval_scenario(
-            "feas_weighted_rel",
-            "Feasibility-weighted MIP (benefit x relative P(close))",
-            "weighted", opts_rel, pairs_full, None,
-        ),
-        _eval_scenario(
-            "feas_weighted_raw",
-            "Expected-value MIP (benefit x raw 7-yr P(close))",
-            "weighted", opts_raw, pairs_full, None,
-        ),
-    ]
+    weighted_rel = _eval_scenario(
+        "prop_weighted_rel",
+        "Propensity-weighted MIP (benefit x relative propensity)",
+        "weighted", opts_rel, pairs_full, None,
+    )
 
-    # 6. Feature odds ratios (sorted by absolute standardized effect size)
+    rate_pre22_4yr = _recent_pre2022_closure_rate(conn)
+    rate_pre22_pct = round(100.0 * rate_pre22_4yr, 2)
+    rate_half_pct = round(100.0 * 0.5 * rate_pre22_4yr, 2)
+    p_4yr_raw = 1.0 - np.power(np.clip(1.0 - p_te, 1e-9, 1.0), 4.0 / 7.0)
+    elig_mask = np.zeros(n, dtype=bool)
+    elig_mask[elig_idxs] = True
+
+    def _eval_two_stage(
+        code_name: str,
+        label: str,
+        target_rate: float,
+        *,
+        cal_mask: np.ndarray | None = None,
+        attempt_cost_k: float = DEFAULT_ATTEMPT_COST_K,
+    ) -> dict:
+        p_cal = recalibrate_probabilities(p_4yr_raw, target_rate, mask=cal_mask)
+        opts_2s, fb_map = build_two_stage_options(opts_full, p_cal, attempt_cost_k=attempt_cost_k)
+        ch, cost, mip_obj = allocator.solve_mckp_mip(opts_2s, bk, pairs_full)
+        gr_ch, gr_cost, gr_ben = allocator.solve_mckp_greedy(opts_2s, bk, pairs_full)
+        if gr_ben > mip_obj:
+            ch, cost = gr_ch, gr_cost
+
+        pvf = allocator.pv_factor()
+        pv_net = 0.0
+        bt_net = 0.0
+        vec = np.zeros(n, dtype=float)
+        attempt_idxs: list[int] = []
+        for i, c in ch.items():
+            if c.startswith("attempt:"):
+                attempt_idxs.append(i)
+                fb_code, pi = fb_map[(i, c)]
+                alt_j, sf = spill_map.get(i, (-1, 0.0))
+                pv_cl = (lam_eb[i] - (0.0 if alt_j < 0 else lam_eb[alt_j] * sf)) * pvf
+                bt_cl_i = y_test[i]
+                bt_cl_j = 0.0 if alt_j < 0 else y_test[alt_j] * sf
+                pv_fb = lam_eb[i] * (1.0 - point_cmfs[fb_code]) * pvf if fb_code else 0.0
+                bt_fb = y_test[i] * (1.0 - point_cmfs[fb_code]) if fb_code else 0.0
+                pv_net += pi * pv_cl + (1.0 - pi) * pv_fb
+                bt_net += pi * (bt_cl_i - bt_cl_j) + (1.0 - pi) * bt_fb
+                vec[i] += pi * bt_cl_i + (1.0 - pi) * bt_fb
+                if alt_j >= 0 and sf > 0.0:
+                    vec[alt_j] -= pi * bt_cl_j
+            else:
+                pv_net += lam_eb[i] * (1.0 - point_cmfs[c]) * pvf
+                gain = y_test[i] * (1.0 - point_cmfs[c])
+                bt_net += gain
+                vec[i] += gain
+
+        bt_usd_speed_m = float(np.dot(vec, crossing_cost_m))
+        n_att = len(attempt_idxs)
+        diff = vec - v_haz
+        if n_att == 0:
+            b_seed = seed + 1000 + int(budget_m)
+        else:
+            import zlib
+            b_seed = seed + 4000 + (zlib.crc32(code_name.encode("utf-8")) % 100000)
+        b_rng = np.random.default_rng(b_seed)
+        boots = np.array([float(np.dot(b_rng.multinomial(n, np.full(n, 1.0 / n)), diff)) for _ in range(500)])
+
+        exp_closures = float(np.sum(p_cal[attempt_idxs])) if n_att else 0.0
+        mean_p_att = float(np.mean(p_cal[attempt_idxs])) if n_att else 0.0
+        mean_pct_att = float(np.mean(elig_pct_rank[attempt_idxs])) if n_att else 100.0
+        real_closed = int(np.sum(te["closed"][attempt_idxs])) if n_att else 0
+        real_rate = 100.0 * real_closed / max(n_att, 1) if n_att else 0.0
+        elig_base_rate = 100.0 * float(np.mean(te["closed"][elig_idxs]))
+        return {
+            "code": code_name,
+            "label": label,
+            "kind": "two_stage",
+            "target_4yr_rate_pct": round(100.0 * target_rate, 2),
+            "attempt_cost_k": attempt_cost_k,
+            "crossings": len(ch),
+            "closures": n_att,                      # closure attempts selected
+            "expected_closures": round(exp_closures, 2),
+            "spend_m": round(cost / 1000.0, 2),
+            "pv_net": round(pv_net, 1),
+            "bt_net": round(bt_net, 1),
+            "bt_usd_speed_m": round(bt_usd_speed_m, 1),
+            "gain_vs_haz_pct": round(100.0 * (bt_net / max(bt_haz, 1e-9) - 1.0), 1),
+            "usd_gain_vs_haz_pct": round(100.0 * (bt_usd_speed_m / max(bt_haz_usd_speed_m, 1e-9) - 1.0), 1),
+            "boot_lo": round(float(np.percentile(boots, 2.5)), 1),
+            "boot_hi": round(float(np.percentile(boots, 97.5)), 1),
+            "mean_pred_4yr_close_pct": round(100.0 * mean_p_att, 2),
+            "mean_feas_percentile": round(mean_pct_att, 1),
+            "real_2022_2025_closed": real_closed,
+            "real_2022_2025_close_rate_pct": round(real_rate, 2),
+            "real_close_lift_vs_elig": round(real_rate / max(elig_base_rate, 1e-6), 2) if n_att else 0.0,
+        }
+
+    two_stage_pre22 = _eval_two_stage(
+        "two_stage_pre22",
+        f"Two-stage attempt -> fallback (2018-2021 rate: {rate_pre22_pct:.2f}%)",
+        rate_pre22_4yr,
+    )
+    two_stage_half = _eval_two_stage(
+        "two_stage_half",
+        f"Two-stage attempt -> fallback (half-rate sensitivity: {rate_half_pct:.2f}%)",
+        0.5 * rate_pre22_4yr,
+    )
+    two_stage_active25 = _eval_two_stage(
+        "two_stage_active25",
+        "Two-stage attempt -> fallback (active outreach scenario: 25% eligible)",
+        0.25,
+        cal_mask=elig_mask,
+    )
+    weighted_models = [weighted_rel, two_stage_pre22, two_stage_half, two_stage_active25]
+
+    # 5b. Severity-weighted (dollars / lives-saved) MIP variant: maximize avoided USDOT societal
+    #     crash costs using pre-2022 timetable-speed severity weights instead of unweighted collisions!
+    pvf = allocator.pv_factor()
+    opts_sev: list[tuple[int, str, float, float]] = []
+    for i, c, cost, ben in opts_full:
+        if c == "closure":
+            alt_j, sf = spill_map.get(i, (-1, 0.0))
+            div_usd = 0.0 if alt_j < 0 else float(lam_eb[alt_j]) * sf * float(crossing_cost_m[alt_j])
+            net_usd = (float(lam_eb[i]) * float(crossing_cost_m[i]) - div_usd) * pvf
+            if net_usd > 0.0:
+                opts_sev.append((i, c, cost, net_usd))
+        else:
+            opts_sev.append((i, c, cost, ben * float(crossing_cost_m[i])))
+
+    sev_mip = _eval_scenario(
+        "severity_weighted_mip",
+        "Severity-weighted MIP (maximize avoided USDOT crash dollars)",
+        "severity", opts_sev, pairs_full, None,
+    )
+    uncon_ch = scenario_chosen["min_pct_0"]
+    sev_ch = scenario_chosen["severity_weighted_mip"]
+    sev_overlap_pct = round(100.0 * len(set(uncon_ch) & set(sev_ch)) / max(len(uncon_ch), 1), 1)
+    uncon_all_spd = float(np.nanmean(te["max_speed"][list(uncon_ch)]))
+    sev_all_spd = float(np.nanmean(te["max_speed"][list(sev_ch)]))
+    sev_vs_col_usd_diff = round(sev_mip["bt_usd_speed_m"] - pareto_curve[-1]["bt_usd_speed_m"], 1)
+    sev_vs_col_usd_pct = round(
+        100.0 * (sev_mip["bt_usd_speed_m"] / max(pareto_curve[-1]["bt_usd_speed_m"], 1e-9) - 1.0), 1
+    )
+    sev_vs_haz_joint = _joint_usd_diff_ci(sev_ch, haz_ch, "sev_vs_haz")
+    sev_vs_col_joint = _joint_usd_diff_ci(sev_ch, uncon_ch, "sev_vs_col")
+    severity_objective_variant = {
+        **sev_mip,
+        "bt_haz_usd_speed_m": round(bt_haz_usd_speed_m, 1),
+        "col_mip_bt_usd_speed_m": pareto_curve[-1]["bt_usd_speed_m"],
+        "col_mip_mean_speed_mph": round(uncon_all_spd, 1),
+        "sev_mip_mean_speed_mph": round(sev_all_spd, 1),
+        "crossing_overlap_with_col_mip_pct": sev_overlap_pct,
+        "usd_gain_vs_col_mip_m": sev_vs_col_usd_diff,
+        "usd_gain_vs_col_mip_pct": sev_vs_col_usd_pct,
+        "usd_gain_vs_col_joint_lo_m": sev_vs_col_joint["diff_lo_m"],
+        "usd_gain_vs_col_joint_hi_m": sev_vs_col_joint["diff_hi_m"],
+        "usd_gain_vs_haz_joint_pct_lo": sev_vs_haz_joint["pct_lo"],
+        "usd_gain_vs_haz_joint_pct_hi": sev_vs_haz_joint["pct_hi"],
+        "usd_gain_vs_haz_joint_diff_lo_m": sev_vs_haz_joint["diff_lo_m"],
+        "usd_gain_vs_haz_joint_diff_hi_m": sev_vs_haz_joint["diff_hi_m"],
+    }
+
+    # 6. Feature odds ratios with human-readable units (sorted by absolute standardized effect)
     odds_ratios = []
     for idx, fname in enumerate(model.feature_names):
+        lbl, unit, delta = FEATURE_SPEC.get(fname, (fname, "per unit", 1.0))
         odds_ratios.append({
             "feature": fname,
-            "label": FEATURE_LABELS.get(fname, fname),
+            "label": lbl,
+            "unit": unit,
             "coef_raw": round(float(model.coef_raw[idx]), 4),
-            "odds_ratio": round(float(np.exp(model.coef_raw[idx])), 3),
+            "odds_ratio": round(float(np.exp(model.coef_raw[idx] * delta)), 2),
             "std_effect": round(float(model.coef_std[idx]), 3),
         })
     odds_ratios.sort(key=lambda r: -abs(r["std_effect"]))
+
+    # 7. USDOT 2024 crash valuation (both uniform AND speed-adjusted!)
+    cost_per_col_m = valuation["cost_per_collision_m"]
+    cost_vsl_only_m = valuation["cost_per_collision_vsl_only_m"]
 
     uncon = pareto_curve[-1]
     easy25 = next(r for r in pareto_curve if r["code"] == "min_pct_75")
     med50 = next(r for r in pareto_curve if r["code"] == "min_pct_50")
     noc = pareto_curve[0]
-    w_rel = weighted_models[0]
+    w_rel = weighted_rel
+    gap_prop = round(uncon["bt_net"] - w_rel["bt_net"], 1)
+    gap_easy = round(uncon["bt_net"] - easy25["bt_net"], 1)
+    gap_prop_spd_m = round(uncon["bt_usd_speed_m"] - w_rel["bt_usd_speed_m"], 1)
+    gap_easy_spd_m = round(uncon["bt_usd_speed_m"] - easy25["bt_usd_speed_m"], 1)
+    gap_prop_joint = _joint_usd_diff_ci(scenario_chosen["min_pct_0"], scenario_chosen["prop_weighted_rel"], "gap_prop")
+    gap_easy_joint = _joint_usd_diff_ci(scenario_chosen["min_pct_0"], scenario_chosen["min_pct_75"], "gap_easy")
+    n_hard_closures = max(uncon["closures"] - w_rel["closures"], 1)
+    usd_per_hard_closure_k = round(1000.0 * gap_prop_spd_m / n_hard_closures, 0)
+    usd_per_hard_closure_lo_k = round(1000.0 * gap_prop_joint["diff_lo_m"] / n_hard_closures, 0)
+    usd_per_hard_closure_hi_k = round(1000.0 * gap_prop_joint["diff_hi_m"] / n_hard_closures, 0)
 
     payload = {
         "source_crossing_run_id": int(src_run_id),
@@ -537,6 +949,8 @@ def run_closure_feasibility(
         "n_train": int(len(tr["closed"])),
         "closed_train": int(np.sum(tr["closed"])),
         "train_close_rate_pct": round(100.0 * float(np.mean(tr["closed"])), 2),
+        "pre22_4yr_close_rate_pct": rate_pre22_pct,
+        "half_pre22_4yr_close_rate_pct": rate_half_pct,
         "n_test": int(n),
         "closed_test": int(np.sum(te["closed"])),
         "test_close_rate_pct": round(100.0 * float(np.mean(te["closed"])), 2),
@@ -551,18 +965,38 @@ def run_closure_feasibility(
         "quintiles_all": quintiles_all,
         "quintiles_eligible": quintiles_elig,
         "bt_haz_baseline": round(bt_haz, 1),
+        "bt_haz_usd_speed_m": round(bt_haz_usd_speed_m, 1),
         "pareto_curve": pareto_curve,
         "weighted_models": weighted_models,
+        "severity_objective_variant": severity_objective_variant,
+        "valuation": valuation,
         "policy_gap": {
             "unconstrained_bt_net": uncon["bt_net"],
-            "feas_weighted_bt_net": w_rel["bt_net"],
+            "prop_weighted_bt_net": w_rel["bt_net"],
+            "two_stage_pre22_bt_net": two_stage_pre22["bt_net"],
+            "two_stage_active25_bt_net": two_stage_active25["bt_net"],
             "above_median_bt_net": med50["bt_net"],
             "easiest_25pct_bt_net": easy25["bt_net"],
             "no_closures_bt_net": noc["bt_net"],
-            "gap_uncon_vs_feas_weighted": round(uncon["bt_net"] - w_rel["bt_net"], 1),
-            "gap_uncon_vs_easiest25": round(uncon["bt_net"] - easy25["bt_net"], 1),
+            "gap_uncon_vs_prop_weighted": gap_prop,
+            "gap_uncon_vs_prop_weighted_usd_m": round(gap_prop * cost_per_col_m, 1),
+            "gap_uncon_vs_prop_weighted_vsl_only_m": round(gap_prop * cost_vsl_only_m, 1),
+            "gap_uncon_vs_prop_weighted_speed_usd_m": gap_prop_spd_m,
+            "gap_uncon_vs_prop_weighted_joint_ci_lo_m": gap_prop_joint["diff_lo_m"],
+            "gap_uncon_vs_prop_weighted_joint_ci_hi_m": gap_prop_joint["diff_hi_m"],
+            "incremental_hard_closures": int(n_hard_closures),
+            "usd_per_hard_closure_k": int(usd_per_hard_closure_k),
+            "usd_per_hard_closure_ci_lo_k": int(usd_per_hard_closure_lo_k),
+            "usd_per_hard_closure_ci_hi_k": int(usd_per_hard_closure_hi_k),
+            "gap_uncon_vs_easiest25": gap_easy,
+            "gap_uncon_vs_easiest25_usd_m": round(gap_easy * cost_per_col_m, 1),
+            "gap_uncon_vs_easiest25_speed_usd_m": gap_easy_spd_m,
+            "gap_uncon_vs_easiest25_joint_ci_lo_m": gap_easy_joint["diff_lo_m"],
+            "gap_uncon_vs_easiest25_joint_ci_hi_m": gap_easy_joint["diff_hi_m"],
             "gap_uncon_vs_above_median": round(uncon["bt_net"] - med50["bt_net"], 1),
-            "share_captured_by_feas_weighted_pct": round(
+            "uncon_mean_closure_speed_mph": uncon["mean_closure_speed_mph"],
+            "prop_weighted_mean_closure_speed_mph": w_rel["mean_closure_speed_mph"],
+            "share_captured_by_prop_weighted_pct": round(
                 100.0 * (w_rel["bt_net"] - noc["bt_net"]) / max(uncon["bt_net"] - noc["bt_net"], 1e-6), 1
             ),
             "share_captured_by_above_median_pct": round(

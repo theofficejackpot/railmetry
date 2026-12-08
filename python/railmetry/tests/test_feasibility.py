@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from railmetry import feasibility
+from railmetry import allocator, feasibility
 
 
 def test_roc_auc_score_exact_and_tie_aware():
@@ -84,3 +84,36 @@ def test_pareto_filtering_and_feasibility_weighted_mip():
     opts_w = [(i, c, cost, ben * float(p[i])) if c == "closure" else (i, c, cost, ben) for i, c, cost, ben in opts]
     ch_w, _, _ = allocator.solve_mckp_mip(opts_w, 100.0, pairs)
     assert ch_w == {1: "closure"}
+
+
+def test_recalibrate_probabilities_and_two_stage_options():
+    p_raw = np.array([0.01, 0.03, 0.05, 0.12, 0.25])
+    p_cal = feasibility.recalibrate_probabilities(p_raw, target_mean=0.02)
+    assert float(np.mean(p_cal)) == pytest.approx(0.02, abs=1e-4)
+    # Order-preserving (monotone logit shift)
+    assert np.all(np.diff(p_cal) > 0)
+
+    # Two-stage attempt_closure: generates blended option for each engineering fallback
+    opts_full = [
+        (0, "fls", 337.0, 5.0),
+        (0, "gates_passive", 574.0, 7.8),
+        (0, "closure", 100.0, 10.0),
+    ]
+    p_close = np.array([0.10])
+    opts_2s, fb_map = feasibility.build_two_stage_options(opts_full, p_close, attempt_cost_k=20.0)
+    assert fb_map[(0, "attempt:fls")] == ("fls", pytest.approx(0.10))
+    assert fb_map[(0, "attempt:gates_passive")] == ("gates_passive", pytest.approx(0.10))
+    att_fls = [o for o in opts_2s if o[1] == "attempt:fls"][0]
+    assert att_fls[2] == pytest.approx(20.0 + 0.10 * 100.0 + 0.90 * 337.0)
+    assert att_fls[3] == pytest.approx(0.10 * 10.0 + 0.90 * 5.0)
+    assert att_fls[2] < 337.0 and att_fls[3] > 5.0
+
+    # Verify no-orphan pairs apply to attempt:* options in both MIP and greedy
+    opts_pair = [
+        (0, "attempt:fls", 100.0, 10.0),
+        (1, "attempt:gates_passive", 100.0, 9.0),
+    ]
+    ch_m, _, _ = allocator.solve_mckp_mip(opts_pair, 250.0, [(0, 1)])
+    ch_g, _, _ = allocator.solve_mckp_greedy(opts_pair, 250.0, [(0, 1)])
+    assert sum(1 for c in ch_m.values() if c.startswith("attempt:")) == 1
+    assert sum(1 for c in ch_g.values() if c.startswith("attempt:")) == 1

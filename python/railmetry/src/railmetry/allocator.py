@@ -422,8 +422,11 @@ def solve_mckp_greedy(
             continue
         if spent + dc > budget_k + 1e-9:
             continue
-        if code == "closure":
-            if any(chosen.get(p) == "closure" for p in blocked_partner.get(i, ())):
+        if code == "closure" or code.startswith("attempt:"):
+            if any(
+                (chosen.get(p) == "closure" or (chosen.get(p) or "").startswith("attempt:"))
+                for p in blocked_partner.get(i, ())
+            ):
                 continue
         chosen[i] = code
         spent += dc
@@ -484,11 +487,11 @@ def solve_mckp_mip(
 
     row_cursor = 1
     var_by_crossing: dict[int, list[int]] = {}
-    close_var: dict[int, int] = {}
+    close_vars: dict[int, list[int]] = {}
     for v_idx, (i, code, _, _) in enumerate(vars_list):
         var_by_crossing.setdefault(i, []).append(v_idx)
-        if code == "closure":
-            close_var[i] = v_idx
+        if code == "closure" or code.startswith("attempt:"):
+            close_vars.setdefault(i, []).append(v_idx)
 
     for i, v_idxs in var_by_crossing.items():
         if len(v_idxs) > 1:
@@ -498,9 +501,11 @@ def solve_mckp_mip(
             row_cursor += 1
 
     for i, j in (orphan_pairs or ()):
-        if i in close_var and j in close_var:
-            rows.append(row_cursor); cols.append(close_var[i]); vals.append(1.0)
-            rows.append(row_cursor); cols.append(close_var[j]); vals.append(1.0)
+        if i in close_vars and j in close_vars:
+            for v_idx in close_vars[i]:
+                rows.append(row_cursor); cols.append(v_idx); vals.append(1.0)
+            for v_idx in close_vars[j]:
+                rows.append(row_cursor); cols.append(v_idx); vals.append(1.0)
             ub.append(1.0)
             row_cursor += 1
 
